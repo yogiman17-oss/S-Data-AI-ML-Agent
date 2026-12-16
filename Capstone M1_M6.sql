@@ -1,0 +1,1574 @@
+-- Databricks notebook source
+-- MAGIC %md
+-- MAGIC # Capstone M1–M6: LendWise Digital Lending Lakehouse
+-- MAGIC
+-- MAGIC **A 2-hour, end-to-end capstone for the Data & AI program (M01 Python → M06 Databricks Lakehouse).** You will build a governed, production-style lending analytics platform for a fictional Indian fintech, **LendWise Finance** — from raw source files to board-level risk KPIs — using Python, SQL, data modelling, ETL/ELT, PySpark and the Databricks Lakehouse (Auto Loader, Delta Lake, MERGE, SCD Type 2, time travel, liquid clustering, Unity Catalog governance).
+-- MAGIC
+-- MAGIC | Item | Value |
+-- MAGIC | --- | --- |
+-- MAGIC | Duration | 120 minutes (hands-on) + production read-along |
+-- MAGIC | Level | Intermediate — assumes M01–M06 labs and exercises completed |
+-- MAGIC | Compute | Serverless (or any UC-enabled cluster, DBR 15.4+) |
+-- MAGIC | Data | Synthetic fintech lending data generated in Task 0 (deterministic, seed 42) |
+-- MAGIC | Output | `cap_*` tables and views in `lakemeter_catalog.data_ai_labs` (configurable with widgets) |
+-- MAGIC | Format per task | **Task brief + To Do + Expected result → Your solution → Answer (with validations) → Justification** |
+
+-- COMMAND ----------
+
+-- DBTITLE 1,1. Business scenario and objectives
+-- MAGIC %md
+-- MAGIC ## 1. Business scenario
+-- MAGIC
+-- MAGIC **LendWise Finance** is a digital NBFC (non-banking financial company) that lends through a mobile app, its website, partner merchants and DSA agents. It offers five products: **Personal Loan (PL)**, **Buy Now Pay Later (BNPL)**, **Small Business Loan (MSME)**, **Education Loan (EDU)** and **Two-Wheeler Loan (TW)**. The Chief Risk Officer needs one trusted, governed view of the loan book for the **30-Nov-2026 month-end board pack**. Today the numbers come from three disconnected systems and spreadsheets.
+-- MAGIC
+-- MAGIC ### Source systems (generated in Task 0)
+-- MAGIC
+-- MAGIC | Source system | Feed | Format | Rows | Deliberate data-quality issues |
+-- MAGIC | --- | --- | --- | --- | --- |
+-- MAGIC | Customer onboarding / KYC | `borrowers` | CSV | 5,060 | 60 duplicate rows, messy e-mail case/spaces, incomes like `1,250,000` or `N/A`, blank state, 15 impossible credit scores |
+-- MAGIC | Loan Origination System (LOS) | `loans` | JSON lines, nested `product` | 12,095 | 30 loans with principal ≤ 0, 40 orphan borrower ids, 25 older versions of the same loan |
+-- MAGIC | Collections ledger | `repayments` | CSV | 143,089 | ~0.5% duplicate rows, empty `paid_date` = unpaid EMI |
+-- MAGIC | Day-2 delta (Task 6) | `borrowers` + `repayments` | CSV | 120 + 150 | 100 profile changes, 20 new customers, 150 cured EMIs |
+-- MAGIC
+-- MAGIC ### Business questions
+-- MAGIC 1. **Size of the book:** total disbursed, outstanding principal, active loans.
+-- MAGIC 2. **Health of the book:** DPD buckets, PAR30, Gross NPA %, collection efficiency.
+-- MAGIC 3. **Where the risk is:** by risk grade, product, state and disbursement vintage.
+-- MAGIC 4. **What changed after yesterday's collections:** incremental update, customer history (SCD2), audit trail.
+-- MAGIC
+-- MAGIC ### Fintech glossary
+-- MAGIC
+-- MAGIC | Term | Meaning in this capstone |
+-- MAGIC | --- | --- |
+-- MAGIC | **EMI** | Equated Monthly Instalment = P·r·(1+r)^n / ((1+r)^n − 1), with r = annual rate / 12 and n = tenor in months |
+-- MAGIC | **DPD** | Days Past Due = as-of date − due date of the **oldest unpaid** instalment (0 if nothing is overdue) |
+-- MAGIC | **DPD bucket** | `0. Current`, `1. 1-30`, `2. 31-60`, `3. 61-90`, `4. 90+` |
+-- MAGIC | **NPA** | Non-Performing Asset: a loan with DPD > 90 (RBI 90-day norm) |
+-- MAGIC | **Gross NPA %** | Outstanding principal of NPA loans / total outstanding principal |
+-- MAGIC | **PAR30** | Portfolio at Risk: outstanding principal with DPD > 30 / total outstanding principal |
+-- MAGIC | **Outstanding principal** | P·((1+r)^n − (1+r)^k) / ((1+r)^n − 1) after k EMIs paid |
+-- MAGIC | **Collection efficiency** | Amount collected / amount due, over all instalments due up to the as-of date |
+-- MAGIC | **Vintage** | Group of loans disbursed in the same quarter, used to compare cohorts |
+-- MAGIC
+-- MAGIC ## 2. Learning outcomes and module mapping
+-- MAGIC
+-- MAGIC | Task | Module | What you prove you can do | Minutes |
+-- MAGIC | --- | --- | --- | --- |
+-- MAGIC | 0. Setup and data generation | M01, M06 | Parameterise a notebook with widgets, write raw files to a UC volume | 10 |
+-- MAGIC | 1. Python finance and DQ library | **M01 Python** | Functions, type hints, dicts, comprehensions, `Counter`, unit-test style asserts | 10 |
+-- MAGIC | 2. Bronze ingestion | **M04 ETL**, **M06** | Auto Loader, schema location, checkpoints, `availableNow`, lineage columns | 15 |
+-- MAGIC | 3. Silver cleansing and quarantine | **M04**, **M05 PySpark** | Typing, `from_json`, dedup with windows, DQ rules, quarantine tables, native EMI | 20 |
+-- MAGIC | 4. Dimensional model | **M03 Data Modelling** | Star schema, grain, surrogate keys, SCD2 columns, PK/FK constraints, date dimension | 15 |
+-- MAGIC | 5. Risk analytics in SQL | **M02 SQL** | CTEs, views, CASE, window functions (`SUM OVER`, `RANK`, `LAG`), aggregations | 20 |
+-- MAGIC | 6. Incremental Lakehouse ops | **M06 Lakehouse** | Incremental Auto Loader, MERGE upsert, SCD2 MERGE, time travel, history, OPTIMIZE, tags, masking | 20 |
+-- MAGIC | 7. Gold layer and reconciliation | **M04**, **M06** | Gold tables, reconciliation to independent control totals, capstone scorecard | 10 |
+-- MAGIC | Production read-along | All | Jobs, Declarative Automation Bundles, CI/CD, SDP, monitoring | homework |
+-- MAGIC
+-- MAGIC ### 2-hour run sheet
+-- MAGIC
+-- MAGIC | Clock | Activity |
+-- MAGIC | --- | --- |
+-- MAGIC | 0:00 – 0:10 | Briefing, read sections 1–5, run Setup and Task 0 |
+-- MAGIC | 0:10 – 0:20 | Task 1 — Python |
+-- MAGIC | 0:20 – 0:35 | Task 2 — Bronze |
+-- MAGIC | 0:35 – 0:55 | Task 3 — Silver |
+-- MAGIC | 0:55 – 1:10 | Task 4 — Model |
+-- MAGIC | 1:10 – 1:30 | Task 5 — SQL analytics |
+-- MAGIC | 1:30 – 1:50 | Task 6 — Incremental, Delta and governance |
+-- MAGIC | 1:50 – 2:00 | Task 7 — Gold, reconciliation and scorecard, debrief |
+
+-- COMMAND ----------
+
+-- DBTITLE 1,3. Architecture and design flow
+-- MAGIC %md
+-- MAGIC ## 3. Architecture and design flow
+-- MAGIC
+-- MAGIC ### 3.1 Logical architecture (medallion on Unity Catalog)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC   SOURCE SYSTEMS              LANDING ZONE (UC Volume)            BRONZE (raw Delta)          SILVER (clean Delta)             MODEL / GOLD (serving)
+-- MAGIC  +------------------+        +-------------------------------+   +----------------------+   +--------------------------+   +-----------------------------+
+-- MAGIC  | KYC onboarding   | CSV -> | /capstone/landing/borrowers/  |-->| cap_bronze_borrowers |-->| cap_silver_borrowers     |-->| cap_dim_borrower (SCD2)     |
+-- MAGIC  | Loan origination | JSON-> | /capstone/landing/loans/      |-->| cap_bronze_loans     |-->| cap_silver_loans         |-->| cap_fact_loan               |
+-- MAGIC  | Collections      | CSV -> | /capstone/landing/repayments/ |-->| cap_bronze_repayments|-->| cap_silver_repayments    |-->| cap_fact_repayment          |
+-- MAGIC  +------------------+        +-------------------------------+   +----------------------+   | cap_quarantine_borrowers |   | cap_dim_product, cap_dim_date|
+-- MAGIC                                      Auto Loader                    all STRING + lineage    | cap_quarantine_loans     |   | cap_v_loan_status (view)    |
+-- MAGIC                                      availableNow + checkpoint      _source_file, _ingest_ts +--------------------------+   | cap_gold_* (KPIs, risk)     |
+-- MAGIC                                                                                            typed, deduped, DQ-checked     | cap_v_borrower_secure (PII) |
+-- MAGIC                                                                                                                           +-----------------------------+
+-- MAGIC                                                                                                                                  |            |
+-- MAGIC                                                                                                                    Dashboards / Genie     Data science
+-- MAGIC   Cross-cutting: Unity Catalog (lineage, tags, comments, masking)  |  Delta Lake (ACID, MERGE, time travel)  |  Lakeflow Jobs (orchestration)
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### 3.2 Design flow (what happens, in order)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC [T0 Generate files] -> [T1 Python rules + EMI] -> [T2 Bronze: ingest as-is] -> [T3 Silver: type, dedup, validate, quarantine]
+-- MAGIC         -> [T4 Model: dims + facts + constraints] -> [T5 SQL: loan status view + risk analytics]
+-- MAGIC         -> [T6 Day-2: incremental ingest -> MERGE (SCD1) -> SCD2 -> history/time travel -> OPTIMIZE -> governance]
+-- MAGIC         -> [T7 Gold: KPI tables -> reconcile with control totals -> scorecard]
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### 3.3 Layer contracts
+-- MAGIC
+-- MAGIC | Layer | Purpose | Rules | Write pattern |
+-- MAGIC | --- | --- | --- | --- |
+-- MAGIC | Landing | Immutable copy of what the source sent | Never edited; one file per source per day | File drop |
+-- MAGIC | Bronze | Replayable raw history | All columns STRING, nothing dropped, `_rescued_data`, `_source_file`, `_ingest_ts` | Append (Auto Loader) |
+-- MAGIC | Silver | Trusted, typed, de-duplicated entities | One row per business key; failed rows go to quarantine with a reason | Replace (initial) then MERGE (incremental) |
+-- MAGIC | Model | Star schema for BI and analytics | Declared grain, PK/FK constraints, SCD2 on borrower | Replace + MERGE |
+-- MAGIC | Gold | Business KPIs ready for the board pack | Reconciled to control totals before publishing | Replace (small, fully recomputed) |
+-- MAGIC
+-- MAGIC ### 3.4 Star schema (Task 4)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC                     +------------------+
+-- MAGIC                     |  cap_dim_date    |
+-- MAGIC                     |  PK date_key     |
+-- MAGIC                     +--------+---------+
+-- MAGIC                              | disbursed_date_key / due_date_key
+-- MAGIC +------------------+  +------+-----------+       +----------------------+
+-- MAGIC | cap_dim_product  |  |  cap_fact_loan   | 1   n |  cap_fact_repayment  |
+-- MAGIC | PK product_code  +--+  PK loan_id      +-------+  PK payment_id       |
+-- MAGIC +------------------+  |  borrower_id     |       |  FK loan_id          |
+-- MAGIC                       |  principal, emi  |       |  amount_due / paid   |
+-- MAGIC                       +------+-----------+       +----------------------+
+-- MAGIC                              | borrower_id (current version)
+-- MAGIC                     +--------+---------+
+-- MAGIC                     | cap_dim_borrower |  SCD2: effective_from, effective_to, is_current
+-- MAGIC                     | PK borrower_sk   |
+-- MAGIC                     +------------------+
+-- MAGIC ```
+-- MAGIC
+-- MAGIC Grain: `fact_loan` = one row per disbursed loan; `fact_repayment` = one row per EMI instalment due up to the as-of date; `dim_borrower` = one row per borrower **version**.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,4. File structure and implementation approach
+-- MAGIC %md
+-- MAGIC ## 4. Required file structure and implementation approach
+-- MAGIC
+-- MAGIC ### 4.1 Capstone workspace and storage layout (what this notebook creates)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC /Workspace/Users/<you>/2. Sessions/1. Data & AI/Capstone/
+-- MAGIC └── Capstone M1_M6                      <- this notebook (brief, tasks, answers, validations)
+-- MAGIC
+-- MAGIC /Volumes/<catalog>/<schema>/<volume>/capstone/
+-- MAGIC ├── landing/                            <- Auto Loader reads from here
+-- MAGIC │   ├── borrowers/borrowers_2026-11-30.csv   (+ borrowers_2026-12-01.csv after Task 6)
+-- MAGIC │   ├── loans/loans_2026-11-30.json
+-- MAGIC │   └── repayments/repayments_2026-11-30.csv (+ repayments_2026-12-01.csv after Task 6)
+-- MAGIC ├── incoming/day2/                      <- tomorrow's files, copied to landing in Task 6
+-- MAGIC ├── _checkpoints/<dataset>/_schema, _cp <- Auto Loader schema + streaming state
+-- MAGIC └── _expected.json                      <- independent control totals from the generator
+-- MAGIC
+-- MAGIC <catalog>.<schema>
+-- MAGIC ├── cap_bronze_{borrowers, loans, repayments}
+-- MAGIC ├── cap_silver_{borrowers, loans, repayments}, cap_quarantine_{borrowers, loans}
+-- MAGIC ├── cap_dim_{product, date, borrower}, cap_fact_{loan, repayment}
+-- MAGIC ├── cap_v_loan_status, cap_v_borrower_secure            (views)
+-- MAGIC └── cap_gold_{portfolio_kpis, risk_by_grade, dpd_buckets, vintage}
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### 4.2 Production repository layout (target state, see section 12)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC lendwise-lakehouse/
+-- MAGIC ├── databricks.yml                     <- Declarative Automation Bundle: targets dev / test / prod
+-- MAGIC ├── resources/
+-- MAGIC │   ├── lendwise_daily.job.yml         <- Lakeflow Job: DAG, schedule, retries, alerts
+-- MAGIC │   └── lendwise.schema.yml            <- UC schema + volume + grants
+-- MAGIC ├── src/
+-- MAGIC │   ├── lendwise/                      <- importable Python package (unit-testable)
+-- MAGIC │   │   ├── config.py                  <- catalog/schema/volume from job parameters
+-- MAGIC │   │   ├── finance.py                 <- calculate_emi, outstanding_principal   (Task 1)
+-- MAGIC │   │   ├── quality.py                 <- validate_loan, DQ rules, check()        (Tasks 1, 3)
+-- MAGIC │   │   ├── bronze.py                  <- ingest_bronze()                         (Task 2)
+-- MAGIC │   │   ├── silver.py                  <- clean_* functions, quarantine            (Task 3)
+-- MAGIC │   │   ├── model.py                   <- dims, facts, SCD2 merge                 (Tasks 4, 6)
+-- MAGIC │   │   └── gold.py                    <- KPI tables + reconciliation             (Task 7)
+-- MAGIC │   ├── notebooks/                     <- thin task entry points: 01_bronze ... 05_gold
+-- MAGIC │   └── sql/                           <- ddl/*.sql, views/v_loan_status.sql, analytics/*.sql
+-- MAGIC ├── tests/
+-- MAGIC │   ├── unit/test_finance.py, test_quality.py
+-- MAGIC │   └── integration/test_pipeline.py   <- runs against a small fixture in the test target
+-- MAGIC ├── fixtures/                          <- tiny sample files for tests
+-- MAGIC ├── .github/workflows/ci.yml           <- lint -> unit tests -> bundle validate -> deploy
+-- MAGIC └── README.md
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### 4.3 Implementation approach
+-- MAGIC 1. **Contract first:** agree on grain, keys, DQ rules and KPI definitions (section 1 glossary) before writing code.
+-- MAGIC 2. **Raw is sacred:** land files unchanged, ingest them as strings in Bronze, so any bug can be fixed by replaying.
+-- MAGIC 3. **Fail loudly, never silently:** every rejected row goes to a quarantine table with a reason; every task ends with `check()` assertions.
+-- MAGIC 4. **Idempotent and re-runnable:** checkpoints, `createOrReplace`, and MERGE conditions mean a re-run gives the same result.
+-- MAGIC 5. **Reconcile before you publish:** Gold numbers must match control totals computed independently by the source (`_expected.json`).
+-- MAGIC 6. **Govern by default:** comments, tags and a masked view are created with the data, not afterwards.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,5. How to use, To Do checklist and rubric
+-- MAGIC %md
+-- MAGIC ## 5. How to use this notebook
+-- MAGIC
+-- MAGIC 1. Run **Setup** and **Task 0** first. They create the data and the helper `check()` used by every task.
+-- MAGIC 2. For each task: read the brief, write code in **Your solution**, then run the **Answer** cell to compare. The answer cells contain `check()` validations: a `FAIL` stops the run and tells you what is wrong.
+-- MAGIC 3. Instructors: run *Run all* to get the reference solution. It runs in about 5–7 minutes on serverless and is fully re-runnable (`reset = true` rebuilds everything).
+-- MAGIC 4. Run tasks **in order**. Task 5 numbers are as of day 1; Task 6 changes the data; Task 7 validates the day-2 state.
+-- MAGIC
+-- MAGIC ### Master To Do checklist
+-- MAGIC
+-- MAGIC - [ ] **Setup** — widgets set, schema and volume exist, old capstone objects reset
+-- MAGIC - [ ] **Task 0** — 3 landing files + 2 day-2 files + `_expected.json` written, row counts confirmed
+-- MAGIC - [ ] **Task 1 (M01)** — `calculate_emi`, `clean_income`, `standardize_email`, `mask_phone`, `validate_loan`; 30 invalid and 25 duplicate loan records found
+-- MAGIC - [ ] **Task 2 (M04/M06)** — 3 Bronze tables via Auto Loader with lineage columns; re-run adds 0 rows
+-- MAGIC - [ ] **Task 3 (M04/M05)** — 3 Silver tables + 2 quarantine tables; EMI derived natively and matches Python
+-- MAGIC - [ ] **Task 4 (M03)** — 2 facts + 3 dims with 5 PKs and 3 FKs; zero orphans
+-- MAGIC - [ ] **Task 5 (M02)** — `cap_v_loan_status` view + 6 analytics queries; DPD buckets match control totals
+-- MAGIC - [ ] **Task 6 (M06)** — day-2 incremental load, MERGE, SCD2, time travel, OPTIMIZE, tags, masked view
+-- MAGIC - [ ] **Task 7** — 4 Gold tables reconciled to control totals; scorecard 100% PASS
+-- MAGIC - [ ] **Read-along** — section 12 production implementation
+-- MAGIC
+-- MAGIC ### Assessment rubric (100 points)
+-- MAGIC
+-- MAGIC | Area | Points | Full marks when |
+-- MAGIC | --- | --- | --- |
+-- MAGIC | Task 1 Python | 10 | Functions are pure, typed, tested; counts match |
+-- MAGIC | Task 2 Bronze | 10 | Auto Loader with checkpoint and lineage; idempotent |
+-- MAGIC | Task 3 Silver | 20 | All DQ rules applied, quarantine with reasons, no duplicate keys |
+-- MAGIC | Task 4 Model | 15 | Correct grain, SCD2 columns, constraints, zero orphans |
+-- MAGIC | Task 5 SQL | 15 | Correct DPD logic, window functions, results match controls |
+-- MAGIC | Task 6 Lakehouse | 15 | Incremental load, MERGE idempotent, SCD2 correct, governance applied |
+-- MAGIC | Task 7 Gold | 10 | KPIs reconcile, scorecard all PASS |
+-- MAGIC | Documentation and production design | 5 | Clear justification, production plan covers jobs, CI/CD, monitoring, security |
+
+-- COMMAND ----------
+
+-- DBTITLE 1,6. Setup: widgets, paths, helpers, reset
+-- MAGIC %python
+-- MAGIC # =====================================================================
+-- MAGIC # SETUP - run first. Parameterised with widgets so a Lakeflow Job can
+-- MAGIC # pass catalog / schema / volume per environment (dev, test, prod).
+-- MAGIC # =====================================================================
+-- MAGIC from pyspark.sql import functions as F, Window as W
+-- MAGIC import json, os, shutil, datetime as dt
+-- MAGIC
+-- MAGIC dbutils.widgets.text("catalog", "lakemeter_catalog", "Catalog")
+-- MAGIC dbutils.widgets.text("schema", "data_ai_labs", "Schema")
+-- MAGIC dbutils.widgets.text("volume", "raw_files", "Volume")
+-- MAGIC dbutils.widgets.dropdown("reset", "true", ["true", "false"], "Reset capstone objects")
+-- MAGIC
+-- MAGIC CATALOG = dbutils.widgets.get("catalog")
+-- MAGIC SCHEMA = dbutils.widgets.get("schema")
+-- MAGIC VOLUME = dbutils.widgets.get("volume")
+-- MAGIC PREFIX = "cap_"
+-- MAGIC BASE = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/capstone"
+-- MAGIC LANDING, INCOMING, CHK = f"{BASE}/landing", f"{BASE}/incoming", f"{BASE}/_checkpoints"
+-- MAGIC AS_OF = dt.date(2026, 11, 30)          # reporting (month-end) date
+-- MAGIC AS_OF_STR = AS_OF.isoformat()
+-- MAGIC
+-- MAGIC spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
+-- MAGIC spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{SCHEMA}.{VOLUME}")
+-- MAGIC spark.sql(f"USE CATALOG {CATALOG}")
+-- MAGIC spark.sql(f"USE SCHEMA {SCHEMA}")
+-- MAGIC
+-- MAGIC def T(name: str) -> str:
+-- MAGIC     """Fully qualified name of a capstone table, e.g. T('silver_loans')."""
+-- MAGIC     return f"{CATALOG}.{SCHEMA}.{PREFIX}{name}"
+-- MAGIC
+-- MAGIC RESULTS = {}
+-- MAGIC def check(name: str, condition, detail: str = ""):
+-- MAGIC     """Record and assert a validation. A failure stops the run with a clear message."""
+-- MAGIC     ok = bool(condition)
+-- MAGIC     RESULTS[name] = ok
+-- MAGIC     print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+-- MAGIC     assert ok, f"Validation failed: {name} {detail}"
+-- MAGIC
+-- MAGIC if dbutils.widgets.get("reset") == "true":
+-- MAGIC     objs = spark.sql(f"""SELECT table_name, table_type FROM {CATALOG}.information_schema.tables
+-- MAGIC                          WHERE table_schema = '{SCHEMA}' AND startswith(table_name, '{PREFIX}')""").collect()
+-- MAGIC     # views first, then facts (child before parent because of foreign keys), then the rest
+-- MAGIC     order = lambda o: 0 if o.table_type == "VIEW" else 1 if o.table_name.endswith("fact_repayment") else 2 if o.table_name.endswith("fact_loan") else 3
+-- MAGIC     for o in sorted(objs, key=order):
+-- MAGIC         spark.sql(f"DROP {'VIEW' if o.table_type == 'VIEW' else 'TABLE'} IF EXISTS {CATALOG}.{SCHEMA}.{o.table_name}")
+-- MAGIC     if os.path.exists(BASE):
+-- MAGIC         shutil.rmtree(BASE)
+-- MAGIC     print(f"Reset done: dropped {len(objs)} capstone objects and cleared {BASE}")
+-- MAGIC
+-- MAGIC print(f"Catalog.schema : {CATALOG}.{SCHEMA}\nLanding        : {LANDING}\nAs-of date     : {AS_OF_STR}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 0: Generate the synthetic lending data
+-- MAGIC %md
+-- MAGIC ## Task 0 — Generate the synthetic fintech data (M01 + M06) · 10 min, run as-is
+-- MAGIC
+-- MAGIC The generator simulates the three LendWise source systems with **seeded randomness (seed 42)**, so every participant gets identical data and identical expected answers. It also writes `_expected.json`: **control totals computed independently in pure Python**, which later tasks use to prove that the Spark pipeline is correct (a reconciliation, exactly like a finance control).
+-- MAGIC
+-- MAGIC **What the generator models**
+-- MAGIC * 5,000 borrowers across 8 Indian states; credit score ~ N(700, 70), mapped to risk grades A–E.
+-- MAGIC * 12,000 loans disbursed Jan-2024 to Oct-2026; interest rate = grade base rate + product adjustment.
+-- MAGIC * Monthly EMI schedules up to 30-Nov-2026. A loan defaults with a grade-based probability (A 2% … E 25%) from a random instalment onwards; 8% of paid EMIs are late.
+-- MAGIC * The data-quality defects listed in section 1, plus a day-2 delta in `incoming/day2/`.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] Run the generator cell (it skips generation if the files already exist).
+-- MAGIC - [ ] Run the verification cell and confirm the row counts.
+-- MAGIC
+-- MAGIC **Expected result:** `borrowers 5,060`, `loans 12,095`, `repayments 143,089` raw rows; day-2 files with 120 and 150 rows.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 0: Data generator (run as-is)
+-- MAGIC %python
+-- MAGIC # =====================================================================
+-- MAGIC # TASK 0 - Synthetic LendWise source systems (deterministic, seed 42)
+-- MAGIC # Pure Python on the driver on purpose: it imitates the upstream systems that
+-- MAGIC # *send* us files. Everything after this cell is processed with Spark.
+-- MAGIC # =====================================================================
+-- MAGIC import random, csv
+-- MAGIC from calendar import monthrange
+-- MAGIC
+-- MAGIC def add_months(d: dt.date, m: int) -> dt.date:
+-- MAGIC     y = d.year + (d.month - 1 + m) // 12; mo = (d.month - 1 + m) % 12 + 1
+-- MAGIC     return dt.date(y, mo, min(d.day, monthrange(y, mo)[1]))
+-- MAGIC def _emi(p, annual_rate, n):
+-- MAGIC     r = annual_rate / 12
+-- MAGIC     return round(p * r * (1 + r) ** n / ((1 + r) ** n - 1), 2)
+-- MAGIC def _outstanding(p, annual_rate, n, k):
+-- MAGIC     r = annual_rate / 12
+-- MAGIC     return p * ((1 + r) ** n - (1 + r) ** k) / ((1 + r) ** n - 1)
+-- MAGIC def grade_of(score: int) -> str:
+-- MAGIC     return "A" if score >= 780 else "B" if score >= 720 else "C" if score >= 660 else "D" if score >= 600 else "E"
+-- MAGIC
+-- MAGIC if os.path.exists(f"{BASE}/_expected.json"):
+-- MAGIC     print("Data already generated - skipping (set reset=true to regenerate).")
+-- MAGIC else:
+-- MAGIC     rng = random.Random(42)
+-- MAGIC     FIRST = ["Aarav","Vivaan","Aditya","Ishaan","Arjun","Sai","Reyansh","Krishna","Ananya","Diya","Aadhya","Saanvi","Myra","Kiara","Priya","Neha","Rohan","Kavya","Rahul","Meera"]
+-- MAGIC     LAST = ["Sharma","Verma","Patel","Iyer","Reddy","Nair","Gupta","Singh","Kulkarni","Das","Mehta","Joshi","Rao","Khan","Banerjee","Pillai","Shah","Ghosh","Chopra","Menon"]
+-- MAGIC     STATES = {"Maharashtra":["Mumbai","Pune","Nagpur"],"Karnataka":["Bengaluru","Mysuru"],"Delhi":["New Delhi"],"Tamil Nadu":["Chennai","Coimbatore"],
+-- MAGIC               "Gujarat":["Ahmedabad","Surat"],"Telangana":["Hyderabad"],"West Bengal":["Kolkata"],"Uttar Pradesh":["Lucknow","Noida"]}
+-- MAGIC     EMP = {"Salaried":(0.55,400000,3000000),"Self-Employed":(0.20,300000,5000000),"Gig Worker":(0.15,180000,900000),"Student":(0.10,60000,240000)}
+-- MAGIC     PRODUCTS = {"PL":("Personal Loan",50000,500000,[12,24,36],0.40),"BNPL":("Buy Now Pay Later",2000,40000,[3,6],0.25),
+-- MAGIC                 "MSME":("Small Business Loan",200000,2000000,[12,24,36],0.10),"EDU":("Education Loan",100000,1000000,[24,36],0.10),
+-- MAGIC                 "TW":("Two-Wheeler Loan",40000,150000,[12,24],0.15)}
+-- MAGIC     GRADE_RATE = {"A":0.11,"B":0.14,"C":0.18,"D":0.23,"E":0.29}
+-- MAGIC     GRADE_PD   = {"A":0.02,"B":0.04,"C":0.08,"D":0.14,"E":0.25}
+-- MAGIC     PROD_ADJ   = {"PL":0.01,"BNPL":0.04,"MSME":0.0,"EDU":-0.02,"TW":0.0}
+-- MAGIC
+-- MAGIC     # ---------- borrowers (KYC system) ----------
+-- MAGIC     N_B = 5000
+-- MAGIC     borrowers = []
+-- MAGIC     for i in range(1, N_B + 1):
+-- MAGIC         fn, ln = rng.choice(FIRST), rng.choice(LAST)
+-- MAGIC         state = rng.choice(list(STATES)); city = rng.choice(STATES[state])
+-- MAGIC         emp = rng.choices(list(EMP), [v[0] for v in EMP.values()])[0]
+-- MAGIC         inc = rng.randint(EMP[emp][1], EMP[emp][2]) // 1000 * 1000
+-- MAGIC         score = max(300, min(900, int(rng.gauss(700, 70))))
+-- MAGIC         dob = dt.date(1966, 1, 1) + dt.timedelta(days=rng.randint(0, 365 * 38))
+-- MAGIC         signup = dt.date(2023, 6, 1) + dt.timedelta(days=rng.randint(0, 1200))
+-- MAGIC         email = f"{fn}.{ln}{i}@{rng.choice(['gmail.com','yahoo.in','outlook.com','rediffmail.com'])}".lower()
+-- MAGIC         borrowers.append(dict(borrower_id=f"B{i:05d}", first_name=fn, last_name=ln, email=email,
+-- MAGIC             phone="+91" + str(rng.randint(6000000000, 9999999999)), dob=dob.isoformat(), city=city, state=state,
+-- MAGIC             employment_type=emp, annual_income=str(inc), credit_score=str(score), signup_date=signup.isoformat()))
+-- MAGIC     idx = list(range(N_B)); rng.shuffle(idx)
+-- MAGIC     bad_score_idx = set(idx[:15])
+-- MAGIC     for k in bad_score_idx: borrowers[k]["credit_score"] = rng.choice(["0", "999", "-1"])
+-- MAGIC     for k in idx[15:515]: borrowers[k]["email"] = "  " + borrowers[k]["email"].upper() + " "
+-- MAGIC     for k in idx[515:815]: borrowers[k]["annual_income"] = f"{int(borrowers[k]['annual_income']):,}"
+-- MAGIC     for k in idx[815:855]: borrowers[k]["annual_income"] = "N/A"
+-- MAGIC     for k in idx[855:955]: borrowers[k]["state"] = ""
+-- MAGIC     valid_borrowers = [b for k, b in enumerate(borrowers) if k not in bad_score_idx]
+-- MAGIC     raw_borrowers = borrowers + [dict(borrowers[k]) for k in rng.sample(range(N_B), 60)]
+-- MAGIC     rng.shuffle(raw_borrowers)
+-- MAGIC
+-- MAGIC     # ---------- loans (Loan Origination System) ----------
+-- MAGIC     N_L = 12000
+-- MAGIC     loans = []
+-- MAGIC     for j in range(1, N_L + 1):
+-- MAGIC         b = rng.choice(valid_borrowers)
+-- MAGIC         code = rng.choices(list(PRODUCTS), [v[4] for v in PRODUCTS.values()])[0]
+-- MAGIC         name, lo, hi, tenors, _ = PRODUCTS[code]
+-- MAGIC         principal = rng.randint(lo // 1000, hi // 1000) * 1000
+-- MAGIC         tenor = rng.choice(tenors); g = grade_of(int(b["credit_score"]))
+-- MAGIC         rate = round(GRADE_RATE[g] + PROD_ADJ[code] + rng.uniform(-0.01, 0.01), 4)
+-- MAGIC         disb = dt.date(2024, 1, 1) + dt.timedelta(days=rng.randint(0, (dt.date(2026, 10, 31) - dt.date(2024, 1, 1)).days))
+-- MAGIC         upd = dt.datetime.combine(disb, dt.time(10, 0)) + dt.timedelta(minutes=rng.randint(1, 2880))
+-- MAGIC         loans.append({"loan_id": f"L{j:06d}", "borrower_id": b["borrower_id"], "product": {"code": code, "name": name},
+-- MAGIC             "principal": principal, "interest_rate": rate, "tenor_months": tenor, "risk_grade": g,
+-- MAGIC             "disbursed_date": disb.isoformat(), "channel": rng.choices(["Mobile App","Web","Partner Merchant","DSA Agent"], [.5,.2,.2,.1])[0],
+-- MAGIC             "loan_status": "DISBURSED", "updated_at": upd.strftime("%Y-%m-%d %H:%M:%S")})
+-- MAGIC     bad_loans = []
+-- MAGIC     for j in range(N_L + 1, N_L + 31):          # 30 loans with principal <= 0
+-- MAGIC         l = dict(rng.choice(loans)); l["loan_id"] = f"L{j:06d}"; l["principal"] = rng.choice([0, -5000, -25000]); bad_loans.append(l)
+-- MAGIC     for j in range(N_L + 31, N_L + 71):         # 40 loans for borrowers that do not exist
+-- MAGIC         l = dict(rng.choice(loans)); l["loan_id"] = f"L{j:06d}"; l["borrower_id"] = f"B9{rng.randint(1000,9999)}"; bad_loans.append(l)
+-- MAGIC     dup_versions = []
+-- MAGIC     for l in rng.sample(loans, 25):             # 25 older 'APPROVED' versions of the same loan_id
+-- MAGIC         o = dict(l); o["loan_status"] = "APPROVED"
+-- MAGIC         o["updated_at"] = (dt.datetime.strptime(l["updated_at"], "%Y-%m-%d %H:%M:%S") - dt.timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+-- MAGIC         dup_versions.append(o)
+-- MAGIC     raw_loans = loans + bad_loans + dup_versions
+-- MAGIC     rng.shuffle(raw_loans)
+-- MAGIC
+-- MAGIC     # ---------- repayments (collections ledger) ----------
+-- MAGIC     repay = []
+-- MAGIC     for l in loans:
+-- MAGIC         p, r, n, g = l["principal"], l["interest_rate"], l["tenor_months"], l["risk_grade"]
+-- MAGIC         disb = dt.date.fromisoformat(l["disbursed_date"]); e = _emi(p, r, n)
+-- MAGIC         k_def = rng.randint(1, n) if rng.random() < GRADE_PD[g] else None
+-- MAGIC         for i in range(1, n + 1):
+-- MAGIC             due = add_months(disb, i)
+-- MAGIC             if due > AS_OF: break
+-- MAGIC             if k_def and i >= k_def:
+-- MAGIC                 paid, amt = None, 0.0
+-- MAGIC             else:
+-- MAGIC                 late = rng.random() < 0.08
+-- MAGIC                 pd_ = due + dt.timedelta(days=rng.randint(1, 25) if late else rng.randint(-3, 0))
+-- MAGIC                 paid, amt = (None, 0.0) if pd_ > AS_OF else (pd_, e)
+-- MAGIC             repay.append({"payment_id": f"{l['loan_id']}-{i:02d}", "loan_id": l["loan_id"], "installment_no": str(i),
+-- MAGIC                 "due_date": due.isoformat(), "paid_date": paid.isoformat() if paid else "", "amount_due": f"{e:.2f}", "amount_paid": f"{amt:.2f}"})
+-- MAGIC     raw_repay = repay + [dict(x) for x in rng.sample(repay, len(repay) // 200)]
+-- MAGIC     rng.shuffle(raw_repay)
+-- MAGIC
+-- MAGIC     # ---------- day-2 delta: cured EMIs + borrower profile changes ----------
+-- MAGIC     by_loan = {}
+-- MAGIC     for x in repay: by_loan.setdefault(x["loan_id"], []).append(x)
+-- MAGIC     def loan_state(cured=frozenset()):
+-- MAGIC         out = {}
+-- MAGIC         for l in loans:
+-- MAGIC             rows = by_loan.get(l["loan_id"], [])
+-- MAGIC             is_paid = lambda x: x["payment_id"] in cured or float(x["amount_paid"]) >= float(x["amount_due"])
+-- MAGIC             unpaid = [x for x in rows if not is_paid(x)]
+-- MAGIC             k = len(rows) - len(unpaid)
+-- MAGIC             dpd = (AS_OF - dt.date.fromisoformat(min(x["due_date"] for x in unpaid))).days if unpaid else 0
+-- MAGIC             out[l["loan_id"]] = dict(k=k, n=l["tenor_months"], dpd=dpd,
+-- MAGIC                 os=_outstanding(l["principal"], l["interest_rate"], l["tenor_months"], k),
+-- MAGIC                 due=sum(float(x["amount_due"]) for x in rows),
+-- MAGIC                 paid=sum(float(x["amount_due"]) if x["payment_id"] in cured else float(x["amount_paid"]) for x in rows))
+-- MAGIC         return out
+-- MAGIC     st1 = loan_state()
+-- MAGIC     cure_rows = []
+-- MAGIC     for lid in rng.sample(sorted(l for l, s in st1.items() if s["dpd"] > 0), 150):
+-- MAGIC         oldest = min([x for x in by_loan[lid] if float(x["amount_paid"]) < float(x["amount_due"])], key=lambda x: x["due_date"])
+-- MAGIC         c = dict(oldest); c["paid_date"] = AS_OF_STR; c["amount_paid"] = c["amount_due"]; cure_rows.append(c)
+-- MAGIC     st2 = loan_state(frozenset(c["payment_id"] for c in cure_rows))
+-- MAGIC     b_changes = []
+-- MAGIC     for b in rng.sample([b for b in valid_borrowers if b["state"] != ""], 100):
+-- MAGIC         c = dict(b); c["email"] = c["email"].strip().lower()
+-- MAGIC         inc = int(c["annual_income"].replace(",", "")) if c["annual_income"] != "N/A" else 500000
+-- MAGIC         c["annual_income"] = str(int(inc * 1.2) // 1000 * 1000)
+-- MAGIC         c["state"] = rng.choice([s for s in STATES if s != b["state"]]); c["city"] = rng.choice(STATES[c["state"]])
+-- MAGIC         b_changes.append(c)
+-- MAGIC     for i in range(N_B + 1, N_B + 21):
+-- MAGIC         b = dict(rng.choice(valid_borrowers)); b["borrower_id"] = f"B{i:05d}"; b["email"] = f"new.customer{i}@gmail.com"; b["signup_date"] = "2026-12-01"
+-- MAGIC         b["annual_income"] = b["annual_income"] if b["annual_income"] != "N/A" else "600000"; b["state"] = b["state"] or "Delhi"
+-- MAGIC         b_changes.append(b)
+-- MAGIC
+-- MAGIC     # ---------- independent control totals ----------
+-- MAGIC     def bucket(d): return "0. Current" if d == 0 else "1. 1-30" if d <= 30 else "2. 31-60" if d <= 60 else "3. 61-90" if d <= 90 else "4. 90+"
+-- MAGIC     def truth(st):
+-- MAGIC         tot = sum(s["os"] for s in st.values()); bk = {}
+-- MAGIC         for s in st.values(): bk[bucket(s["dpd"])] = bk.get(bucket(s["dpd"]), 0) + 1
+-- MAGIC         return dict(dpd_buckets=dict(sorted(bk.items())), total_outstanding=round(tot, 2),
+-- MAGIC                     active_loans=sum(1 for s in st.values() if s["k"] < s["n"]), npa_loans=sum(1 for s in st.values() if s["dpd"] > 90),
+-- MAGIC                     npa_pct=round(100 * sum(s["os"] for s in st.values() if s["dpd"] > 90) / tot, 2),
+-- MAGIC                     par30_pct=round(100 * sum(s["os"] for s in st.values() if s["dpd"] > 30) / tot, 2),
+-- MAGIC                     collection_efficiency_pct=round(100 * sum(s["paid"] for s in st.values()) / sum(s["due"] for s in st.values()), 2))
+-- MAGIC     EXPECTED = dict(
+-- MAGIC         raw=dict(borrowers=len(raw_borrowers), loans=len(raw_loans), repayments=len(raw_repay)),
+-- MAGIC         python=dict(invalid_loan_records=len(bad_loans) - 40, duplicate_loan_ids=len(dup_versions), emi_100k_12pct_12m=_emi(100000, 0.12, 12)),
+-- MAGIC         silver=dict(borrowers=len(valid_borrowers), borrowers_quarantine=len(bad_score_idx), loans=N_L, loans_quarantine=len(bad_loans), repayments=len(repay)),
+-- MAGIC         total_disbursed=float(sum(l["principal"] for l in loans)),
+-- MAGIC         day1=truth(st1), day2=truth(st2),
+-- MAGIC         day2_changes=dict(cured_payments=len(cure_rows), borrower_updates=100, new_borrowers=20))
+-- MAGIC
+-- MAGIC     # ---------- write the source files to the UC volume ----------
+-- MAGIC     def write_csv(path, rows):
+-- MAGIC         os.makedirs(os.path.dirname(path), exist_ok=True)
+-- MAGIC         with open(path, "w", newline="") as f:
+-- MAGIC             w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+-- MAGIC     def write_jsonl(path, rows):
+-- MAGIC         os.makedirs(os.path.dirname(path), exist_ok=True)
+-- MAGIC         with open(path, "w") as f: f.write("\n".join(json.dumps(r) for r in rows))
+-- MAGIC     write_csv(f"{LANDING}/borrowers/borrowers_2026-11-30.csv", raw_borrowers)
+-- MAGIC     write_jsonl(f"{LANDING}/loans/loans_2026-11-30.json", raw_loans)
+-- MAGIC     write_csv(f"{LANDING}/repayments/repayments_2026-11-30.csv", raw_repay)
+-- MAGIC     write_csv(f"{INCOMING}/day2/borrowers/borrowers_2026-12-01.csv", b_changes)
+-- MAGIC     write_csv(f"{INCOMING}/day2/repayments/repayments_2026-12-01.csv", cure_rows)
+-- MAGIC     with open(f"{BASE}/_expected.json", "w") as f: json.dump(EXPECTED, f, indent=1)
+-- MAGIC     print("Synthetic LendWise data generated.")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 0: Verify landing files and control totals
+-- MAGIC %python
+-- MAGIC # Verify what landed and load the independent control totals used by all later checks
+-- MAGIC with open(f"{BASE}/_expected.json") as f:
+-- MAGIC     EXPECTED = json.load(f)
+-- MAGIC
+-- MAGIC files = [(f.path.replace("dbfs:", "").replace(BASE, "capstone"), f.size) for d in ["landing/borrowers", "landing/loans", "landing/repayments",
+-- MAGIC          "incoming/day2/borrowers", "incoming/day2/repayments"] for f in dbutils.fs.ls(f"{BASE}/{d}")]
+-- MAGIC display(spark.createDataFrame(files, "file STRING, size_bytes LONG"))
+-- MAGIC
+-- MAGIC raw_counts = {"borrowers": spark.read.option("header", True).csv(f"{LANDING}/borrowers").count(),
+-- MAGIC               "loans": spark.read.json(f"{LANDING}/loans").count(),
+-- MAGIC               "repayments": spark.read.option("header", True).csv(f"{LANDING}/repayments").count()}
+-- MAGIC for ds, n in raw_counts.items():
+-- MAGIC     check(f"T0 raw {ds} file rows", n == EXPECTED["raw"][ds], f"{n:,}")
+-- MAGIC check("T0 day-2 repayment file rows", spark.read.option("header", True).csv(f"{INCOMING}/day2/repayments").count() == 150)
+-- MAGIC check("T0 day-2 borrower file rows", spark.read.option("header", True).csv(f"{INCOMING}/day2/borrowers").count() == 120)
+-- MAGIC print(json.dumps(EXPECTED["silver"], indent=1))
+-- MAGIC print(spark.read.text(f"{LANDING}/loans").first().value)   # one raw LOS record: note the nested product object
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 1: Python finance and data-quality library (M01)
+-- MAGIC %md
+-- MAGIC ## Task 1 — Python finance and data-quality library (M01 Python) · 10 min
+-- MAGIC
+-- MAGIC Before touching Spark, the risk team wants the business rules written as **small, pure, testable Python functions**. In production they live in `src/lendwise/finance.py` and `quality.py` and are covered by unit tests.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] `calculate_emi(principal, annual_rate, tenor_months) -> float` using the EMI formula, rounded to 2 decimals.
+-- MAGIC - [ ] `clean_income(value) -> float | None`: `"1,250,000"` → `1250000.0`; `"N/A"`, `""` or `None` → `None`.
+-- MAGIC - [ ] `standardize_email(value) -> str | None`: trim + lower-case; `None` if there is no `@`.
+-- MAGIC - [ ] `mask_phone(value) -> str`: `+919876543210` → `+91******3210`.
+-- MAGIC - [ ] `validate_loan(record: dict) -> list[str]`: return every rule a raw LOS record breaks: required fields present, `principal > 0`, `0.01 <= interest_rate <= 0.60`, `tenor_months` in {3, 6, 12, 24, 36}.
+-- MAGIC - [ ] Read every raw loan JSON line, count records that break a rule and `loan_id`s that appear more than once (use `collections.Counter`).
+-- MAGIC
+-- MAGIC **Expected result**
+-- MAGIC * `calculate_emi(100000, 0.12, 12) == 8884.88`
+-- MAGIC * **30** invalid loan records (all `principal must be > 0`) and **25** duplicated `loan_id`s.
+-- MAGIC * The 40 orphan-borrower loans are **not** found here: that needs a lookup against the borrower master (Task 3).
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 1: Your solution
+-- MAGIC %python
+-- MAGIC # Task 1 - Your solution
+-- MAGIC # def calculate_emi(principal: float, annual_rate: float, tenor_months: int) -> float: ...
+-- MAGIC # def clean_income(value) -> float | None: ...
+-- MAGIC # def standardize_email(value) -> str | None: ...
+-- MAGIC # def mask_phone(value: str) -> str: ...
+-- MAGIC # def validate_loan(record: dict) -> list[str]: ...
+-- MAGIC # Hint: records = [json.loads(r.value) for r in spark.read.text(f"{LANDING}/loans").collect()]
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 1: Answer
+-- MAGIC %python
+-- MAGIC # Task 1 - Answer
+-- MAGIC from collections import Counter
+-- MAGIC
+-- MAGIC REQUIRED_LOAN_FIELDS = ("loan_id", "borrower_id", "principal", "interest_rate", "tenor_months", "disbursed_date")
+-- MAGIC ALLOWED_TENORS = {3, 6, 12, 24, 36}
+-- MAGIC
+-- MAGIC def calculate_emi(principal: float, annual_rate: float, tenor_months: int) -> float:
+-- MAGIC     """Equated Monthly Instalment (reducing balance)."""
+-- MAGIC     if tenor_months <= 0:
+-- MAGIC         raise ValueError("tenor_months must be positive")
+-- MAGIC     r = annual_rate / 12
+-- MAGIC     if r == 0:
+-- MAGIC         return round(principal / tenor_months, 2)
+-- MAGIC     growth = (1 + r) ** tenor_months
+-- MAGIC     return round(principal * r * growth / (growth - 1), 2)
+-- MAGIC
+-- MAGIC def clean_income(value) -> float | None:
+-- MAGIC     """'1,250,000' -> 1250000.0 ; 'N/A' / '' / None -> None."""
+-- MAGIC     if value is None:
+-- MAGIC         return None
+-- MAGIC     text = str(value).replace(",", "").strip()
+-- MAGIC     try:
+-- MAGIC         return float(text)
+-- MAGIC     except ValueError:
+-- MAGIC         return None
+-- MAGIC
+-- MAGIC def standardize_email(value) -> str | None:
+-- MAGIC     if value is None:
+-- MAGIC         return None
+-- MAGIC     email = str(value).strip().lower()
+-- MAGIC     return email if "@" in email else None
+-- MAGIC
+-- MAGIC def mask_phone(value: str) -> str:
+-- MAGIC     return value[:3] + "*" * 6 + value[-4:] if value and len(value) >= 7 else value
+-- MAGIC
+-- MAGIC def validate_loan(record: dict) -> list[str]:
+-- MAGIC     """Return the list of rules a raw LOS record breaks (empty list = valid)."""
+-- MAGIC     errors = [f"missing {f}" for f in REQUIRED_LOAN_FIELDS if record.get(f) in (None, "")]
+-- MAGIC     if errors:
+-- MAGIC         return errors
+-- MAGIC     if float(record["principal"]) <= 0:
+-- MAGIC         errors.append("principal must be > 0")
+-- MAGIC     if not 0.01 <= float(record["interest_rate"]) <= 0.60:
+-- MAGIC         errors.append("interest_rate outside 1%-60%")
+-- MAGIC     if int(record["tenor_months"]) not in ALLOWED_TENORS:
+-- MAGIC         errors.append("tenor_months not allowed")
+-- MAGIC     return errors
+-- MAGIC
+-- MAGIC # --- unit-test style checks on known answers ---
+-- MAGIC check("T1 calculate_emi known value", calculate_emi(100000, 0.12, 12) == EXPECTED["python"]["emi_100k_12pct_12m"], "8,884.88")
+-- MAGIC check("T1 calculate_emi zero rate", calculate_emi(12000, 0.0, 12) == 1000.0)
+-- MAGIC check("T1 clean_income", clean_income("1,250,000") == 1250000.0 and clean_income("N/A") is None and clean_income("") is None)
+-- MAGIC check("T1 standardize_email", standardize_email("  PRIYA.SHAH1@GMAIL.COM ") == "priya.shah1@gmail.com" and standardize_email("bad.mail") is None)
+-- MAGIC check("T1 mask_phone", mask_phone("+919876543210") == "+91******3210")
+-- MAGIC
+-- MAGIC # --- apply to the real raw feed (12k small records: fine on the driver) ---
+-- MAGIC records = [json.loads(r.value) for r in spark.read.text(f"{LANDING}/loans").collect()]
+-- MAGIC invalid = {r["loan_id"]: errs for r in records if (errs := validate_loan(r))}
+-- MAGIC duplicates = sorted(k for k, c in Counter(r["loan_id"] for r in records).items() if c > 1)
+-- MAGIC print(f"Records read: {len(records):,}")
+-- MAGIC print("Rule breaks :", Counter(e for errs in invalid.values() for e in errs))
+-- MAGIC print("Sample      :", list(invalid.items())[:3])
+-- MAGIC check("T1 invalid loan records", len(invalid) == EXPECTED["python"]["invalid_loan_records"], f"{len(invalid)}")
+-- MAGIC check("T1 duplicated loan_ids", len(duplicates) == EXPECTED["python"]["duplicate_loan_ids"], f"{len(duplicates)}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 1: Justification
+-- MAGIC %md
+-- MAGIC ### Task 1 — Justification
+-- MAGIC * **Pure functions with type hints** have no Spark or I/O dependency, so they can be unit-tested in CI in milliseconds (`tests/unit/test_finance.py`). This is the cheapest place to catch a wrong formula.
+-- MAGIC * **`validate_loan` returns all broken rules, not `True/False`.** The quarantine table needs a *reason*, and analysts fix sources faster when they see every problem at once.
+-- MAGIC * **Known-answer tests** (100,000 at 12% for 12 months = 8,884.88) prove the formula before it is used on 12,000 loans. The zero-rate branch prevents a divide-by-zero for interest-free BNPL offers.
+-- MAGIC * **`Counter` for duplicates** is O(n) and readable. Duplicates are *not* errors here: they are older versions of the same loan, which Task 3 resolves by keeping the latest `updated_at`.
+-- MAGIC * **Why orphans are not caught:** record-level checks cannot see other datasets. Referential checks belong in Silver, where both datasets are available (separation of concerns).
+-- MAGIC * Collecting 12k rows to the driver is acceptable for a rule demo. In production the same rules run as Spark expressions (Task 3) or SDP expectations, never as a Python loop over big data.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 2: Bronze ingestion with Auto Loader (M04/M06)
+-- MAGIC %md
+-- MAGIC ## Task 2 — Bronze ingestion with Auto Loader (M04 ETL + M06 Lakehouse) · 15 min
+-- MAGIC
+-- MAGIC Land each feed **as-is** into a Bronze Delta table, so that any later bug can be fixed by replaying from Bronze instead of asking the source to resend.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] Write a reusable `ingest_bronze(dataset, fmt, options)` that reads `LANDING/<dataset>` with **Auto Loader** (`cloudFiles`).
+-- MAGIC - [ ] Keep every column as STRING (`cloudFiles.inferColumnTypes = false`), use a schema location and `schemaEvolutionMode = rescue`.
+-- MAGIC - [ ] Add lineage columns `_source_file` (from `_metadata.file_path`) and `_ingest_ts`.
+-- MAGIC - [ ] Write with a **checkpoint** and `trigger(availableNow=True)` into `cap_bronze_<dataset>`; wait for the query to finish.
+-- MAGIC - [ ] Ingest `borrowers` (CSV, header), `loans` (JSON) and `repayments` (CSV, header).
+-- MAGIC - [ ] Prove idempotency: run the ingestion again and show the row count does not change.
+-- MAGIC
+-- MAGIC **Expected result:** `cap_bronze_borrowers 5,060`, `cap_bronze_loans 12,095`, `cap_bronze_repayments 143,089`; no NULL `_source_file`; nothing in `_rescued_data`; a re-run adds 0 rows. Notice that `product` is a JSON **string** in Bronze: parsing is Silver's job.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 2: Your solution
+-- MAGIC %python
+-- MAGIC # Task 2 - Your solution
+-- MAGIC # def ingest_bronze(dataset: str, fmt: str, options: dict | None = None) -> int:
+-- MAGIC #     reader = spark.readStream.format("cloudFiles").option("cloudFiles.format", fmt) ...
+-- MAGIC #     ... .writeStream.option("checkpointLocation", ...).trigger(availableNow=True).toTable(T(f"bronze_{dataset}"))
+-- MAGIC #     query.awaitTermination(); return spark.table(...).count()
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 2: Answer
+-- MAGIC %python
+-- MAGIC # Task 2 - Answer
+-- MAGIC BRONZE_FEEDS = [("borrowers", "csv", {"header": "true"}),
+-- MAGIC                 ("loans", "json", {}),
+-- MAGIC                 ("repayments", "csv", {"header": "true"})]
+-- MAGIC
+-- MAGIC def ingest_bronze(dataset: str, fmt: str, options: dict | None = None) -> int:
+-- MAGIC     """Incrementally ingest new files of one feed into cap_bronze_<dataset>. Returns the table row count."""
+-- MAGIC     reader = (spark.readStream.format("cloudFiles")
+-- MAGIC               .option("cloudFiles.format", fmt)
+-- MAGIC               .option("cloudFiles.schemaLocation", f"{CHK}/{dataset}/_schema")
+-- MAGIC               .option("cloudFiles.inferColumnTypes", "false")        # Bronze keeps raw strings
+-- MAGIC               .option("cloudFiles.schemaEvolutionMode", "rescue"))   # unexpected columns -> _rescued_data
+-- MAGIC     for key, value in (options or {}).items():
+-- MAGIC         reader = reader.option(key, value)
+-- MAGIC     stream = (reader.load(f"{LANDING}/{dataset}")
+-- MAGIC               .withColumn("_source_file", F.col("_metadata.file_path"))
+-- MAGIC               .withColumn("_ingest_ts", F.current_timestamp()))
+-- MAGIC     query = (stream.writeStream
+-- MAGIC              .option("checkpointLocation", f"{CHK}/{dataset}/_cp")
+-- MAGIC              .trigger(availableNow=True)                             # process what is there, then stop
+-- MAGIC              .toTable(T(f"bronze_{dataset}")))
+-- MAGIC     query.awaitTermination()
+-- MAGIC     return spark.table(T(f"bronze_{dataset}")).count()
+-- MAGIC
+-- MAGIC bronze_counts = {ds: ingest_bronze(ds, fmt, opts) for ds, fmt, opts in BRONZE_FEEDS}
+-- MAGIC for ds, n in bronze_counts.items():
+-- MAGIC     check(f"T2 cap_bronze_{ds} rows", n == EXPECTED["raw"][ds], f"{n:,}")
+-- MAGIC     tbl = spark.table(T(f"bronze_{ds}"))
+-- MAGIC     check(f"T2 cap_bronze_{ds} lineage populated", tbl.filter("_source_file IS NULL OR _ingest_ts IS NULL").count() == 0)
+-- MAGIC     check(f"T2 cap_bronze_{ds} nothing rescued", tbl.filter("_rescued_data IS NOT NULL").count() == 0)
+-- MAGIC
+-- MAGIC rerun = ingest_bronze("loans", "json")
+-- MAGIC check("T2 re-run is idempotent (checkpoint skips processed files)", rerun == EXPECTED["raw"]["loans"], f"{rerun:,}")
+-- MAGIC display(spark.table(T("bronze_loans")).limit(5))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 2: Justification
+-- MAGIC %md
+-- MAGIC ### Task 2 — Justification
+-- MAGIC * **Auto Loader instead of `spark.read`:** it tracks which files were already processed in the checkpoint. Tomorrow's run (Task 6) reads only the new files: incremental, exactly-once, with no file-tracking code to maintain.
+-- MAGIC * **`availableNow=True`** gives batch-style cost (the stream stops when it is done) with streaming semantics. This is the right trigger for a daily Lakeflow Job; switch to a continuous trigger only if the business needs minutes-level latency.
+-- MAGIC * **All columns as STRING + `rescue` mode:** Bronze must never fail because a source sent `N/A` in a number column or added a column. Typing happens in Silver, where failures are handled with a reason.
+-- MAGIC * **Lineage columns** (`_source_file`, `_ingest_ts`) answer the auditor's question "which file did this number come from?" and let Task 6 select only the day-2 rows.
+-- MAGIC * **One generic function for three feeds** = less code to test. In production it becomes `src/lendwise/bronze.py`, or a streaming table in a Lakeflow Spark Declarative Pipeline (section 12).
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 3: Silver cleansing and quarantine (M04/M05)
+-- MAGIC %md
+-- MAGIC ## Task 3 — Silver: type, de-duplicate, validate, quarantine (M04 ETL + M05 PySpark) · 20 min
+-- MAGIC
+-- MAGIC Turn Bronze into **trusted entities**: one row per business key, correct data types, and every rejected row kept in a quarantine table with a reason. Use **native PySpark expressions only** (no Python UDFs).
+-- MAGIC
+-- MAGIC **To Do — borrowers**
+-- MAGIC - [ ] Remove exact duplicate rows; trim names (`initcap`), `lower(trim(email))`, blank state → `Unknown`.
+-- MAGIC - [ ] `annual_income`: remove commas, `try_cast` to DECIMAL(14,2) (`N/A` → NULL); `credit_score` → INT; dates → DATE.
+-- MAGIC - [ ] Rule: `credit_score BETWEEN 300 AND 900` and e-mail contains `@`. Valid → `cap_silver_borrowers`, invalid → `cap_quarantine_borrowers` with `_dq_reason`.
+-- MAGIC
+-- MAGIC **To Do — loans**
+-- MAGIC - [ ] Parse `product` with `from_json` into `product_code` / `product_name`; cast numbers and dates.
+-- MAGIC - [ ] Keep only the **latest version** of each `loan_id` (window `row_number()` over `updated_at DESC`).
+-- MAGIC - [ ] Rules with a reason: `principal <= 0`; rate outside 1%–60%; **orphan `borrower_id`** (not in Silver borrowers).
+-- MAGIC - [ ] Derive `emi` natively with `F.pow` and cross-check 500 loans against `calculate_emi` from Task 1.
+-- MAGIC
+-- MAGIC **To Do — repayments**
+-- MAGIC - [ ] Cast types, empty `paid_date` → NULL, de-duplicate by `payment_id`, derive `days_late`, keep only rows for Silver loans.
+-- MAGIC
+-- MAGIC **Expected result:** `cap_silver_borrowers 4,985` (15 quarantined), `cap_silver_loans 12,000` (70 quarantined: 30 `principal <= 0` + 40 `orphan borrower_id`), `cap_silver_repayments 142,378`; no duplicate keys; 0 EMI mismatches.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 3: Your solution
+-- MAGIC %python
+-- MAGIC # Task 3 - Your solution
+-- MAGIC # def clean_borrowers(bronze_df): ...
+-- MAGIC # def clean_loans(bronze_df, silver_borrowers_df): ...      # from_json, row_number dedup, _dq_reason, emi
+-- MAGIC # def clean_repayments(bronze_df): ...
+-- MAGIC # Write valid rows with df.writeTo(T("silver_...")).createOrReplace() and invalid rows to T("quarantine_...")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 3: Answer
+-- MAGIC %python
+-- MAGIC # Task 3 - Answer
+-- MAGIC def clean_borrowers(bronze_df):
+-- MAGIC     return (bronze_df
+-- MAGIC         .dropDuplicates([c for c in bronze_df.columns if not c.startswith("_")])     # exact duplicate rows
+-- MAGIC         .select(
+-- MAGIC             F.trim("borrower_id").alias("borrower_id"),
+-- MAGIC             F.initcap(F.trim("first_name")).alias("first_name"),
+-- MAGIC             F.initcap(F.trim("last_name")).alias("last_name"),
+-- MAGIC             F.lower(F.trim("email")).alias("email"),
+-- MAGIC             F.trim("phone").alias("phone"),
+-- MAGIC             F.to_date("dob").alias("dob"),
+-- MAGIC             F.trim("city").alias("city"),
+-- MAGIC             F.coalesce(F.nullif(F.trim("state"), F.lit("")), F.lit("Unknown")).alias("state"),
+-- MAGIC             F.trim("employment_type").alias("employment_type"),
+-- MAGIC             F.expr("try_cast(regexp_replace(annual_income, ',', '') AS DECIMAL(14,2))").alias("annual_income"),
+-- MAGIC             F.expr("try_cast(credit_score AS INT)").alias("credit_score"),
+-- MAGIC             F.to_date("signup_date").alias("signup_date"),
+-- MAGIC             "_source_file", "_ingest_ts"))
+-- MAGIC
+-- MAGIC BORROWER_RULE = F.col("credit_score").between(300, 900) & F.col("email").contains("@") & F.col("borrower_id").isNotNull()
+-- MAGIC
+-- MAGIC def clean_loans(bronze_df, silver_borrowers_df):
+-- MAGIC     r = F.col("interest_rate") / 12
+-- MAGIC     growth = F.pow(1 + r, F.col("tenor_months"))
+-- MAGIC     latest = W.partitionBy("loan_id").orderBy(F.col("updated_at").desc())
+-- MAGIC     known = silver_borrowers_df.select("borrower_id", F.lit(True).alias("_known_borrower"))
+-- MAGIC     return (bronze_df
+-- MAGIC         .withColumn("product", F.from_json("product", "code STRING, name STRING"))
+-- MAGIC         .select("loan_id", "borrower_id",
+-- MAGIC                 F.col("product.code").alias("product_code"), F.col("product.name").alias("product_name"),
+-- MAGIC                 F.expr("try_cast(principal AS DECIMAL(14,2))").alias("principal"),
+-- MAGIC                 F.expr("try_cast(interest_rate AS DOUBLE)").alias("interest_rate"),
+-- MAGIC                 F.expr("try_cast(tenor_months AS INT)").alias("tenor_months"),
+-- MAGIC                 "risk_grade", F.to_date("disbursed_date").alias("disbursed_date"), "channel", "loan_status",
+-- MAGIC                 F.to_timestamp("updated_at").alias("updated_at"), "_source_file", "_ingest_ts")
+-- MAGIC         .withColumn("_rn", F.row_number().over(latest)).filter("_rn = 1").drop("_rn")   # latest version wins
+-- MAGIC         .join(known, "borrower_id", "left")
+-- MAGIC         .withColumn("_dq_reason",
+-- MAGIC             F.when(F.col("principal").isNull() | (F.col("principal") <= 0), "principal <= 0")
+-- MAGIC              .when(~F.col("interest_rate").between(0.01, 0.60), "interest_rate outside 1%-60%")
+-- MAGIC              .when(F.col("_known_borrower").isNull(), "orphan borrower_id"))
+-- MAGIC         .withColumn("emi", F.round(F.col("principal") * r * growth / (growth - 1), 2).cast("decimal(14,2)"))
+-- MAGIC         .drop("_known_borrower"))
+-- MAGIC
+-- MAGIC def clean_repayments(bronze_df):
+-- MAGIC     latest = W.partitionBy("payment_id").orderBy(F.col("_ingest_ts").desc())
+-- MAGIC     return (bronze_df
+-- MAGIC         .select("payment_id", "loan_id", F.col("installment_no").cast("int").alias("installment_no"),
+-- MAGIC                 F.to_date("due_date").alias("due_date"),
+-- MAGIC                 F.to_date(F.nullif("paid_date", F.lit(""))).alias("paid_date"),
+-- MAGIC                 F.col("amount_due").cast("decimal(14,2)").alias("amount_due"),
+-- MAGIC                 F.col("amount_paid").cast("decimal(14,2)").alias("amount_paid"),
+-- MAGIC                 "_source_file", "_ingest_ts")
+-- MAGIC         .withColumn("_rn", F.row_number().over(latest)).filter("_rn = 1").drop("_rn")
+-- MAGIC         .withColumn("days_late", F.when(F.col("paid_date").isNotNull(), F.datediff("paid_date", "due_date"))))
+-- MAGIC
+-- MAGIC # ---- borrowers ----
+-- MAGIC borrowers_df = clean_borrowers(spark.table(T("bronze_borrowers")))
+-- MAGIC borrowers_df.filter(BORROWER_RULE).writeTo(T("silver_borrowers")).createOrReplace()
+-- MAGIC (borrowers_df.filter(~BORROWER_RULE)
+-- MAGIC     .withColumn("_dq_reason", F.lit("credit_score outside 300-900 or invalid email/id"))
+-- MAGIC     .writeTo(T("quarantine_borrowers")).createOrReplace())
+-- MAGIC # ---- loans ----
+-- MAGIC loans_df = clean_loans(spark.table(T("bronze_loans")), spark.table(T("silver_borrowers")))
+-- MAGIC loans_df.filter("_dq_reason IS NULL").drop("_dq_reason").writeTo(T("silver_loans")).createOrReplace()
+-- MAGIC loans_df.filter("_dq_reason IS NOT NULL").writeTo(T("quarantine_loans")).createOrReplace()
+-- MAGIC # ---- repayments (only for trusted loans) ----
+-- MAGIC (clean_repayments(spark.table(T("bronze_repayments")))
+-- MAGIC     .join(spark.table(T("silver_loans")).select("loan_id"), "loan_id", "left_semi")
+-- MAGIC     .writeTo(T("silver_repayments")).createOrReplace())
+-- MAGIC
+-- MAGIC # ---- validations ----
+-- MAGIC exp = EXPECTED["silver"]
+-- MAGIC for tbl, key, n in [("silver_borrowers", "borrower_id", exp["borrowers"]), ("silver_loans", "loan_id", exp["loans"]),
+-- MAGIC                     ("silver_repayments", "payment_id", exp["repayments"])]:
+-- MAGIC     df = spark.table(T(tbl)); cnt = df.count()
+-- MAGIC     check(f"T3 cap_{tbl} rows", cnt == n, f"{cnt:,}")
+-- MAGIC     check(f"T3 cap_{tbl} unique {key}", df.select(key).distinct().count() == cnt)
+-- MAGIC check("T3 quarantine_borrowers rows", spark.table(T("quarantine_borrowers")).count() == exp["borrowers_quarantine"])
+-- MAGIC reasons = {r["_dq_reason"]: r["count"] for r in spark.table(T("quarantine_loans")).groupBy("_dq_reason").count().collect()}
+-- MAGIC check("T3 quarantine_loans reasons", reasons == {"principal <= 0": 30, "orphan borrower_id": 40}, str(reasons))
+-- MAGIC sb = spark.table(T("silver_borrowers"))
+-- MAGIC check("T3 e-mails standardised", sb.filter(F.col("email") != F.lower(F.trim("email"))).count() == 0)
+-- MAGIC check("T3 no blank state", sb.filter("state IS NULL OR state = ''").count() == 0)
+-- MAGIC check("T3 all loans are latest DISBURSED version", spark.table(T("silver_loans")).filter("loan_status <> 'DISBURSED'").count() == 0)
+-- MAGIC sample = spark.table(T("silver_loans")).orderBy("loan_id").limit(500).collect()
+-- MAGIC mismatch = [s.loan_id for s in sample if abs(float(s.emi) - calculate_emi(float(s.principal), s.interest_rate, s.tenor_months)) > 0.01]
+-- MAGIC check("T3 Spark EMI == Python calculate_emi (500 loans)", not mismatch, f"{len(mismatch)} mismatches")
+-- MAGIC display(spark.table(T("quarantine_loans")).select("loan_id", "borrower_id", "principal", "_dq_reason").limit(10))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 3: Justification
+-- MAGIC %md
+-- MAGIC ### Task 3 — Justification
+-- MAGIC * **Quarantine, don't drop.** Deleting bad rows silently would understate the book by the value of the 70 rejected loans and nobody would know. A quarantine table with `_dq_reason` lets operations fix the source, and its row count is a DQ KPI you can alert on.
+-- MAGIC * **`try_cast` instead of `cast`:** under ANSI mode a plain cast of `N/A` fails the whole job. `try_cast` turns it into NULL, which a rule then handles deliberately.
+-- MAGIC * **Latest version wins (`row_number` over `updated_at DESC`)** is the standard way to collapse change records to the current state. `dropDuplicates` would keep an arbitrary version (it could be the older `APPROVED` one).
+-- MAGIC * **Orphan check in Silver:** a loan without a known borrower breaks KYC traceability and the FK in Task 4. It needs both datasets, which is why it was not possible in Task 1.
+-- MAGIC * **Native EMI (`F.pow`) instead of a Python UDF:** it stays inside the Spark engine (Photon), with no Python serialisation, so it is much faster at scale. The cross-check against Task 1 proves the two implementations agree.
+-- MAGIC * **`createOrReplace` for the initial load** makes the task re-runnable. Incremental changes use MERGE (Task 6).
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 4: Dimensional model (M03)
+-- MAGIC %md
+-- MAGIC ## Task 4 — Dimensional model: star schema with SCD2 (M03 Data Modelling) · 15 min
+-- MAGIC
+-- MAGIC BI tools, Genie and the risk team need a stable, documented model instead of raw Silver tables. Build the star schema from section 3.4.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] `cap_dim_product` (5 rows, PK `product_code`) with category and `secured_flag`.
+-- MAGIC - [ ] `cap_dim_date` from `sequence(2024-01-01, 2027-12-31)`, PK `date_key` (yyyyMMdd INT), with quarter, month and month-end flag.
+-- MAGIC - [ ] `cap_dim_borrower` as **SCD Type 2**: surrogate key `borrower_sk = xxhash64(borrower_id, effective_from)`, `effective_from`, `effective_to = 9999-12-31`, `is_current = true`, plus derived `income_band` and `credit_band`.
+-- MAGIC - [ ] `cap_fact_loan` (grain: one row per loan) with `disbursed_date_key`, and `cap_fact_repayment` (grain: one row per instalment) with **liquid clustering** on `loan_id`.
+-- MAGIC - [ ] Declare PRIMARY KEY and FOREIGN KEY constraints (informational in Unity Catalog), plus table comments.
+-- MAGIC - [ ] Validate: counts, 5 PKs + 3 FKs present, zero orphans, `fact_repayment.amount_due` = `fact_loan.emi`.
+-- MAGIC
+-- MAGIC **Expected result:** dim_product 5, dim_date 1,461, dim_borrower 4,985 (all current), fact_loan 12,000, fact_repayment 142,378; 0 orphans; 0 EMI mismatches.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 4: Your solution
+-- MAGIC %python
+-- MAGIC # Task 4 - Your solution
+-- MAGIC # spark.sql(f"CREATE OR REPLACE TABLE {T('dim_product')} (product_code STRING NOT NULL, ..., CONSTRAINT ... PRIMARY KEY (product_code))")
+-- MAGIC # ... dim_date, dim_borrower (SCD2 columns), fact_loan, fact_repayment (CLUSTER BY (loan_id)) with FOREIGN KEY constraints
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 4: Answer
+-- MAGIC %python
+-- MAGIC # Task 4 - Answer
+-- MAGIC # Facts reference dims through FKs: drop children first so the cell can be re-run.
+-- MAGIC for t in ["fact_repayment", "fact_loan"]:
+-- MAGIC     spark.sql(f"DROP TABLE IF EXISTS {T(t)}")
+-- MAGIC
+-- MAGIC INCOME_BAND = """CASE WHEN annual_income IS NULL THEN 'Unknown' WHEN annual_income < 300000 THEN '< 3L'
+-- MAGIC   WHEN annual_income < 1000000 THEN '3L-10L' WHEN annual_income < 2500000 THEN '10L-25L' ELSE '25L+' END"""
+-- MAGIC CREDIT_BAND = """CASE WHEN credit_score >= 780 THEN 'A' WHEN credit_score >= 720 THEN 'B' WHEN credit_score >= 660 THEN 'C'
+-- MAGIC   WHEN credit_score >= 600 THEN 'D' ELSE 'E' END"""
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('dim_product')} (
+-- MAGIC   product_code STRING NOT NULL, product_name STRING, product_category STRING, secured_flag BOOLEAN,
+-- MAGIC   CONSTRAINT cap_pk_dim_product PRIMARY KEY (product_code))
+-- MAGIC   COMMENT 'Capstone: lending products (conformed dimension)'""")
+-- MAGIC spark.sql(f"""INSERT INTO {T('dim_product')} VALUES
+-- MAGIC   ('PL','Personal Loan','Unsecured Retail',false), ('BNPL','Buy Now Pay Later','Unsecured Retail',false),
+-- MAGIC   ('MSME','Small Business Loan','Business',true), ('EDU','Education Loan','Unsecured Retail',false),
+-- MAGIC   ('TW','Two-Wheeler Loan','Secured Retail',true)""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('dim_date')} (
+-- MAGIC   date_key INT NOT NULL, date DATE, year INT, quarter STRING, month INT, month_name STRING, is_month_end BOOLEAN,
+-- MAGIC   CONSTRAINT cap_pk_dim_date PRIMARY KEY (date_key)) COMMENT 'Capstone: calendar dimension 2024-2027'""")
+-- MAGIC spark.sql(f"""INSERT INTO {T('dim_date')}
+-- MAGIC   SELECT CAST(date_format(d, 'yyyyMMdd') AS INT), d, year(d), concat(year(d), '-Q', quarter(d)), month(d), date_format(d, 'MMM'), d = last_day(d)
+-- MAGIC   FROM (SELECT explode(sequence(DATE'2024-01-01', DATE'2027-12-31')) AS d)""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('dim_borrower')} (
+-- MAGIC   borrower_sk BIGINT NOT NULL, borrower_id STRING NOT NULL, full_name STRING, email STRING, phone STRING, dob DATE,
+-- MAGIC   city STRING, state STRING, employment_type STRING, annual_income DECIMAL(14,2), income_band STRING,
+-- MAGIC   credit_score INT, credit_band STRING, effective_from DATE, effective_to DATE, is_current BOOLEAN,
+-- MAGIC   CONSTRAINT cap_pk_dim_borrower PRIMARY KEY (borrower_sk))
+-- MAGIC   COMMENT 'Capstone: borrower dimension, SCD Type 2 (one row per borrower version)'""")
+-- MAGIC spark.sql(f"""INSERT INTO {T('dim_borrower')}
+-- MAGIC   SELECT xxhash64(borrower_id, DATE'1900-01-01'), borrower_id, concat_ws(' ', first_name, last_name), email, phone, dob,
+-- MAGIC          city, state, employment_type, annual_income, {INCOME_BAND}, credit_score, {CREDIT_BAND},
+-- MAGIC          DATE'1900-01-01', DATE'9999-12-31', true
+-- MAGIC   FROM {T('silver_borrowers')}""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('fact_loan')} (
+-- MAGIC   loan_id STRING NOT NULL, borrower_id STRING NOT NULL, product_code STRING, disbursed_date_key INT, disbursed_date DATE,
+-- MAGIC   principal DECIMAL(14,2), interest_rate DOUBLE, tenor_months INT, emi DECIMAL(14,2), risk_grade STRING, channel STRING,
+-- MAGIC   CONSTRAINT cap_pk_fact_loan PRIMARY KEY (loan_id),
+-- MAGIC   CONSTRAINT cap_fk_loan_product FOREIGN KEY (product_code) REFERENCES {T('dim_product')},
+-- MAGIC   CONSTRAINT cap_fk_loan_date FOREIGN KEY (disbursed_date_key) REFERENCES {T('dim_date')})
+-- MAGIC   COMMENT 'Capstone: one row per disbursed loan (grain = loan_id)'""")
+-- MAGIC spark.sql(f"""INSERT INTO {T('fact_loan')}
+-- MAGIC   SELECT loan_id, borrower_id, product_code, CAST(date_format(disbursed_date, 'yyyyMMdd') AS INT), disbursed_date,
+-- MAGIC          principal, interest_rate, tenor_months, emi, risk_grade, channel FROM {T('silver_loans')}""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('fact_repayment')} (
+-- MAGIC   payment_id STRING NOT NULL, loan_id STRING NOT NULL, installment_no INT, due_date_key INT, due_date DATE, paid_date DATE,
+-- MAGIC   amount_due DECIMAL(14,2), amount_paid DECIMAL(14,2), days_late INT,
+-- MAGIC   CONSTRAINT cap_pk_fact_repayment PRIMARY KEY (payment_id),
+-- MAGIC   CONSTRAINT cap_fk_repay_loan FOREIGN KEY (loan_id) REFERENCES {T('fact_loan')})
+-- MAGIC   CLUSTER BY (loan_id)
+-- MAGIC   COMMENT 'Capstone: one row per EMI instalment due up to the as-of date (grain = payment_id)'""")
+-- MAGIC spark.sql(f"""INSERT INTO {T('fact_repayment')}
+-- MAGIC   SELECT payment_id, loan_id, installment_no, CAST(date_format(due_date, 'yyyyMMdd') AS INT), due_date, paid_date,
+-- MAGIC          amount_due, amount_paid, days_late FROM {T('silver_repayments')}""")
+-- MAGIC
+-- MAGIC # ---- validations ----
+-- MAGIC expected_rows = {"dim_product": 5, "dim_date": 1461, "dim_borrower": EXPECTED["silver"]["borrowers"],
+-- MAGIC                  "fact_loan": EXPECTED["silver"]["loans"], "fact_repayment": EXPECTED["silver"]["repayments"]}
+-- MAGIC for t, n in expected_rows.items():
+-- MAGIC     cnt = spark.table(T(t)).count()
+-- MAGIC     check(f"T4 cap_{t} rows", cnt == n, f"{cnt:,}")
+-- MAGIC cons = {r.constraint_type: r.n for r in spark.sql(f"""SELECT constraint_type, COUNT(*) n FROM {CATALOG}.information_schema.table_constraints
+-- MAGIC          WHERE table_schema = '{SCHEMA}' AND startswith(table_name, '{PREFIX}') GROUP BY constraint_type""").collect()}
+-- MAGIC check("T4 constraints declared (5 PK, 3 FK)", cons.get("PRIMARY KEY") == 5 and cons.get("FOREIGN KEY") == 3, str(cons))
+-- MAGIC orphans = spark.sql(f"""SELECT
+-- MAGIC   (SELECT COUNT(*) FROM {T('fact_loan')} f LEFT ANTI JOIN {T('dim_product')} p USING (product_code)) AS loan_no_product,
+-- MAGIC   (SELECT COUNT(*) FROM {T('fact_loan')} f LEFT ANTI JOIN {T('dim_borrower')} b USING (borrower_id)) AS loan_no_borrower,
+-- MAGIC   (SELECT COUNT(*) FROM {T('fact_loan')} f LEFT ANTI JOIN {T('dim_date')} d ON f.disbursed_date_key = d.date_key) AS loan_no_date,
+-- MAGIC   (SELECT COUNT(*) FROM {T('fact_repayment')} r LEFT ANTI JOIN {T('fact_loan')} f USING (loan_id)) AS repayment_no_loan""").first().asDict()
+-- MAGIC check("T4 zero orphans across the star", sum(orphans.values()) == 0, str(orphans))
+-- MAGIC emi_gap = spark.sql(f"SELECT COUNT(*) FROM {T('fact_repayment')} r JOIN {T('fact_loan')} f USING (loan_id) WHERE r.amount_due <> f.emi").first()[0]
+-- MAGIC check("T4 instalment amount_due equals loan EMI", emi_gap == 0, f"{emi_gap} mismatches")
+-- MAGIC check("T4 dim_borrower all current", spark.table(T("dim_borrower")).filter("NOT is_current").count() == 0)
+-- MAGIC display(spark.sql(f"DESCRIBE DETAIL {T('fact_repayment')}").select("name", "clusteringColumns", "numFiles", "sizeInBytes"))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 4: Justification
+-- MAGIC %md
+-- MAGIC ### Task 4 — Justification
+-- MAGIC * **Star schema with declared grain:** every metric has one obvious table to aggregate (`fact_loan` for disbursement, `fact_repayment` for collections), so loans are not double-counted when joined to instalments.
+-- MAGIC * **SCD Type 2 on borrower:** a customer who moves state or gets a higher income must not rewrite history. Risk reports "by state at origination" stay correct, and auditors can see past versions. The deterministic `xxhash64(borrower_id, effective_from)` surrogate key is reproducible on re-runs, unlike a sequence.
+-- MAGIC * **Date dimension:** fiscal quarters, month-end flags and calendar attributes in one place instead of repeated `date_format` logic in every query.
+-- MAGIC * **PK/FK constraints are informational in Unity Catalog** (they are not enforced). They document the model for BI tools, Genie and the optimizer, which is why the orphan checks are still run explicitly.
+-- MAGIC * **Liquid clustering on `fact_repayment(loan_id)`:** the largest table is almost always filtered or joined by loan, so clustering on it reduces files scanned. Unlike partitioning, it does not create small files and the key can be changed later.
+-- MAGIC * **Drop children before parents** keeps the notebook re-runnable while FKs exist.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Risk analytics in SQL (M02)
+-- MAGIC %md
+-- MAGIC ## Task 5 — Portfolio and risk analytics in SQL (M02 SQL) · 20 min
+-- MAGIC
+-- MAGIC The CRO's questions are answered in SQL on the star schema. First build one reusable **view** with the as-of status of every loan, then query it.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] **View `cap_v_loan_status`** (CTE + LEFT JOIN): per loan, `paid_installments`, `total_due`, `total_paid`, `dpd` (as-of date − oldest unpaid due date), `dpd_bucket`, `loan_state` (`CLOSED` when all instalments are paid) and `outstanding_principal` (glossary formula).
+-- MAGIC - [ ] **Q1 Product mix:** loans, disbursed (₹ Cr), average ticket, principal-weighted rate, share of book with `SUM() OVER ()`.
+-- MAGIC - [ ] **Q2 DPD buckets:** loans, outstanding (₹ Cr) and % of outstanding per bucket.
+-- MAGIC - [ ] **Q3 Risk by grade:** NPA rate and `RANK()` of grades by NPA rate.
+-- MAGIC - [ ] **Q4 Monthly disbursement trend:** running total and month-over-month growth with `LAG()`.
+-- MAGIC - [ ] **Q5 Vintage:** % of loans currently 30+ DPD by disbursement quarter.
+-- MAGIC - [ ] **Q6 Top 5 states by outstanding,** using the **current** borrower version from the SCD2 dimension.
+-- MAGIC
+-- MAGIC **Expected result (day 1, as of 30-Nov-2026):** DPD buckets `0. Current 11,001`, `1. 1-30 232`, `2. 31-60 25`, `3. 61-90 36`, `4. 90+ 706`; total disbursed ₹354.70 Cr; Gross NPA 8.43%; PAR30 8.98%; collection efficiency 95.84%. NPA rate should rise steadily from grade A to grade E.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Your solution
+-- MAGIC %python
+-- MAGIC # Task 5 - Your solution
+-- MAGIC # spark.sql(f"""CREATE OR REPLACE VIEW {T('v_loan_status')} AS WITH inst AS (SELECT loan_id, COUNT_IF(...) ... GROUP BY loan_id) SELECT ...""")
+-- MAGIC # display(spark.sql(f"SELECT ... FROM {T('v_loan_status')} ..."))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Answer - loan status view and KPI check
+-- MAGIC %python
+-- MAGIC # Task 5 - Answer (part 1): the as-of loan status view
+-- MAGIC spark.sql(f"""CREATE OR REPLACE VIEW {T('v_loan_status')}
+-- MAGIC COMMENT 'Capstone: as-of loan status - paid instalments, DPD, bucket, state and outstanding principal' AS
+-- MAGIC WITH inst AS (
+-- MAGIC   SELECT loan_id,
+-- MAGIC          COUNT_IF(amount_paid >= amount_due)                       AS paid_installments,
+-- MAGIC          MIN(CASE WHEN amount_paid < amount_due THEN due_date END) AS oldest_unpaid_due,
+-- MAGIC          SUM(amount_due)  AS total_due,
+-- MAGIC          SUM(amount_paid) AS total_paid
+-- MAGIC   FROM {T('fact_repayment')}
+-- MAGIC   WHERE due_date <= DATE'{AS_OF_STR}'
+-- MAGIC   GROUP BY loan_id),
+-- MAGIC base AS (
+-- MAGIC   SELECT f.*, COALESCE(i.paid_installments, 0) AS paid_installments, COALESCE(i.total_due, 0) AS total_due,
+-- MAGIC          COALESCE(i.total_paid, 0) AS total_paid,
+-- MAGIC          COALESCE(datediff(DATE'{AS_OF_STR}', i.oldest_unpaid_due), 0) AS dpd
+-- MAGIC   FROM {T('fact_loan')} f LEFT JOIN inst i USING (loan_id))
+-- MAGIC SELECT *,
+-- MAGIC   CASE WHEN dpd = 0 THEN '0. Current' WHEN dpd <= 30 THEN '1. 1-30' WHEN dpd <= 60 THEN '2. 31-60'
+-- MAGIC        WHEN dpd <= 90 THEN '3. 61-90' ELSE '4. 90+' END                                  AS dpd_bucket,
+-- MAGIC   CASE WHEN paid_installments = tenor_months THEN 'CLOSED' ELSE 'ACTIVE' END            AS loan_state,
+-- MAGIC   ROUND(principal * (pow(1 + interest_rate / 12, tenor_months) - pow(1 + interest_rate / 12, paid_installments))
+-- MAGIC                   / (pow(1 + interest_rate / 12, tenor_months) - 1), 2)                AS outstanding_principal
+-- MAGIC FROM base""")
+-- MAGIC
+-- MAGIC KPI_SQL = f"""SELECT COUNT(*) AS total_loans, SUM(principal) AS total_disbursed,
+-- MAGIC   ROUND(SUM(outstanding_principal), 2) AS total_outstanding, COUNT_IF(loan_state = 'ACTIVE') AS active_loans,
+-- MAGIC   COUNT_IF(dpd > 90) AS npa_loans,
+-- MAGIC   ROUND(100 * SUM(CASE WHEN dpd > 30 THEN outstanding_principal END) / SUM(outstanding_principal), 2) AS par30_pct,
+-- MAGIC   ROUND(100 * SUM(CASE WHEN dpd > 90 THEN outstanding_principal END) / SUM(outstanding_principal), 2) AS gross_npa_pct,
+-- MAGIC   ROUND(100 * SUM(total_paid) / SUM(total_due), 2) AS collection_efficiency_pct
+-- MAGIC FROM {T('v_loan_status')}"""
+-- MAGIC
+-- MAGIC def validate_kpis(kpi: dict, exp: dict, label: str):
+-- MAGIC     buckets = {r.dpd_bucket: r.n for r in spark.sql(f"SELECT dpd_bucket, COUNT(*) n FROM {T('v_loan_status')} GROUP BY 1").collect()}
+-- MAGIC     check(f"{label} DPD buckets match control totals", buckets == exp["dpd_buckets"], str(dict(sorted(buckets.items()))))
+-- MAGIC     check(f"{label} total outstanding (within Rs 1)", abs(float(kpi["total_outstanding"]) - exp["total_outstanding"]) < 1, f"{float(kpi['total_outstanding']):,.2f}")
+-- MAGIC     check(f"{label} active loans", kpi["active_loans"] == exp["active_loans"], f"{kpi['active_loans']:,}")
+-- MAGIC     check(f"{label} NPA loans", kpi["npa_loans"] == exp["npa_loans"], f"{kpi['npa_loans']:,}")
+-- MAGIC     check(f"{label} Gross NPA %", float(kpi["gross_npa_pct"]) == exp["npa_pct"], f"{kpi['gross_npa_pct']}%")
+-- MAGIC     check(f"{label} PAR30 %", float(kpi["par30_pct"]) == exp["par30_pct"], f"{kpi['par30_pct']}%")
+-- MAGIC     check(f"{label} collection efficiency %", float(kpi["collection_efficiency_pct"]) == exp["collection_efficiency_pct"], f"{kpi['collection_efficiency_pct']}%")
+-- MAGIC
+-- MAGIC kpi_day1 = spark.sql(KPI_SQL).first().asDict()
+-- MAGIC check("T5 total disbursed", float(kpi_day1["total_disbursed"]) == EXPECTED["total_disbursed"], f"Rs {float(kpi_day1['total_disbursed']) / 1e7:,.2f} Cr")
+-- MAGIC validate_kpis(kpi_day1, EXPECTED["day1"], "T5 day-1")
+-- MAGIC display(spark.sql(KPI_SQL))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Answer - Q1 product mix and Q2 DPD buckets
+-- MAGIC %python
+-- MAGIC # Q1 Product mix (share of book with a window over the whole result)
+-- MAGIC q1 = spark.sql(f"""
+-- MAGIC SELECT p.product_name, p.product_category,
+-- MAGIC        COUNT(*)                                                      AS loans,
+-- MAGIC        ROUND(SUM(f.principal) / 1e7, 2)                              AS disbursed_cr,
+-- MAGIC        ROUND(AVG(f.principal), 0)                                    AS avg_ticket_inr,
+-- MAGIC        ROUND(100 * SUM(f.principal * f.interest_rate) / SUM(f.principal), 2) AS weighted_rate_pct,
+-- MAGIC        ROUND(100 * SUM(f.principal) / SUM(SUM(f.principal)) OVER (), 2)       AS share_of_book_pct
+-- MAGIC FROM {T('fact_loan')} f JOIN {T('dim_product')} p USING (product_code)
+-- MAGIC GROUP BY p.product_name, p.product_category
+-- MAGIC ORDER BY disbursed_cr DESC""")
+-- MAGIC display(q1)
+-- MAGIC check("T5 Q1 shares add up to 100%", abs(sum(r.share_of_book_pct for r in q1.collect()) - 100) < 0.05)
+-- MAGIC
+-- MAGIC # Q2 DPD buckets
+-- MAGIC q2 = spark.sql(f"""
+-- MAGIC SELECT dpd_bucket, COUNT(*) AS loans,
+-- MAGIC        ROUND(SUM(outstanding_principal) / 1e7, 2) AS outstanding_cr,
+-- MAGIC        ROUND(100 * SUM(outstanding_principal) / SUM(SUM(outstanding_principal)) OVER (), 2) AS pct_of_outstanding
+-- MAGIC FROM {T('v_loan_status')}
+-- MAGIC GROUP BY dpd_bucket ORDER BY dpd_bucket""")
+-- MAGIC display(q2)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Answer - Q3 grade, Q4 trend, Q5 vintage, Q6 states
+-- MAGIC %python
+-- MAGIC # Q3 Risk by grade, ranked by NPA rate
+-- MAGIC q3 = spark.sql(f"""
+-- MAGIC WITH g AS (
+-- MAGIC   SELECT risk_grade, COUNT(*) AS loans, ROUND(AVG(interest_rate) * 100, 2) AS avg_rate_pct,
+-- MAGIC          ROUND(100 * COUNT_IF(dpd > 90) / COUNT(*), 2) AS npa_rate_pct,
+-- MAGIC          ROUND(SUM(outstanding_principal) / 1e7, 2)   AS outstanding_cr
+-- MAGIC   FROM {T('v_loan_status')} GROUP BY risk_grade)
+-- MAGIC SELECT *, RANK() OVER (ORDER BY npa_rate_pct DESC) AS risk_rank FROM g ORDER BY risk_grade""")
+-- MAGIC display(q3)
+-- MAGIC rates = [r.npa_rate_pct for r in q3.collect()]
+-- MAGIC check("T5 Q3 NPA rate rises from grade A to E", rates == sorted(rates), str(rates))
+-- MAGIC
+-- MAGIC # Q4 Monthly disbursement trend: running total + month-over-month growth
+-- MAGIC display(spark.sql(f"""
+-- MAGIC WITH m AS (
+-- MAGIC   SELECT date_trunc('MONTH', disbursed_date) AS month, COUNT(*) AS loans, SUM(principal) / 1e7 AS disbursed_cr
+-- MAGIC   FROM {T('fact_loan')} GROUP BY 1)
+-- MAGIC SELECT month, loans, ROUND(disbursed_cr, 2) AS disbursed_cr,
+-- MAGIC        ROUND(SUM(disbursed_cr) OVER (ORDER BY month), 2) AS running_total_cr,
+-- MAGIC        ROUND(100 * (disbursed_cr - LAG(disbursed_cr) OVER (ORDER BY month)) / LAG(disbursed_cr) OVER (ORDER BY month), 1) AS mom_growth_pct
+-- MAGIC FROM m ORDER BY month"""))
+-- MAGIC
+-- MAGIC # Q5 Vintage analysis: current 30+ DPD rate by disbursement quarter
+-- MAGIC display(spark.sql(f"""
+-- MAGIC SELECT d.quarter AS vintage, COUNT(*) AS loans,
+-- MAGIC        ROUND(100 * COUNT_IF(s.dpd > 30) / COUNT(*), 2) AS dpd30_plus_pct,
+-- MAGIC        ROUND(100 * COUNT_IF(s.loan_state = 'CLOSED') / COUNT(*), 2) AS closed_pct
+-- MAGIC FROM {T('v_loan_status')} s JOIN {T('dim_date')} d ON s.disbursed_date_key = d.date_key
+-- MAGIC GROUP BY d.quarter ORDER BY d.quarter"""))
+-- MAGIC
+-- MAGIC # Q6 Top 5 states by outstanding - current SCD2 version of the borrower
+-- MAGIC q6 = spark.sql(f"""
+-- MAGIC SELECT b.state, COUNT(*) AS loans, ROUND(SUM(s.outstanding_principal) / 1e7, 2) AS outstanding_cr,
+-- MAGIC        ROUND(100 * SUM(CASE WHEN s.dpd > 90 THEN s.outstanding_principal END) / SUM(s.outstanding_principal), 2) AS gross_npa_pct
+-- MAGIC FROM {T('v_loan_status')} s JOIN {T('dim_borrower')} b ON s.borrower_id = b.borrower_id AND b.is_current
+-- MAGIC GROUP BY b.state ORDER BY outstanding_cr DESC LIMIT 5""")
+-- MAGIC display(q6)
+-- MAGIC check("T5 Q6 join to current borrower keeps one row per loan",
+-- MAGIC       spark.sql(f"SELECT COUNT(*) FROM {T('v_loan_status')} s JOIN {T('dim_borrower')} b ON s.borrower_id = b.borrower_id AND b.is_current").first()[0] == EXPECTED["silver"]["loans"])
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 5: Justification
+-- MAGIC %md
+-- MAGIC ### Task 5 — Justification
+-- MAGIC * **One view, one definition.** DPD, NPA and outstanding are defined once in `cap_v_loan_status`, so every query, dashboard and Genie answer uses the same logic. Because it is a view, it reflects the day-2 changes in Task 6 automatically.
+-- MAGIC * **DPD from the *oldest* unpaid instalment** is the regulatory convention: a borrower who pays this month's EMI but still owes last quarter's is still 90+ DPD.
+-- MAGIC * **Outstanding principal by formula** instead of principal − paid: EMIs contain interest, so subtracting payments would understate exposure.
+-- MAGIC * **Window functions instead of self-joins:** `SUM() OVER ()` for share of book, `RANK()` for grade ranking, `LAG()` for month-over-month growth. One pass over the data and easy to read.
+-- MAGIC * **`COUNT_IF` and `CASE` inside `SUM`** compute conditional metrics in a single aggregation.
+-- MAGIC * **`is_current` in the SCD2 join (Q6)** is essential: without it, borrowers with two versions would double their loans after Task 6. The check proves the join keeps exactly 12,000 rows.
+-- MAGIC * **Reading the results:** risk rises monotonically from grade A to E, which validates the pricing model. The 90+ bucket holds most of the delinquency, so collections should focus on early buckets (1–30) before loans roll into NPA.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Incremental Lakehouse operations (M06)
+-- MAGIC %md
+-- MAGIC ## Task 6 — Day 2: incremental load, MERGE, SCD2, time travel, optimisation and governance (M06 Lakehouse) · 20 min
+-- MAGIC
+-- MAGIC It is 1-Dec-2026. Collections cured 150 overdue EMIs and the KYC system sent 100 profile changes plus 20 new customers. Apply **only the change**, keep history, prove what changed, and secure the PII.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] **6a Incremental ingest:** copy `incoming/day2/*` into `landing/`, run `ingest_bronze` again. Only the new files are read.
+-- MAGIC - [ ] **6b SCD1 upserts in Silver:** `MERGE` day-2 borrowers into `cap_silver_borrowers` and day-2 repayments into `cap_silver_repayments`.
+-- MAGIC - [ ] **6c Fact upsert:** `MERGE` repayments into `cap_fact_repayment`; update only rows that really changed.
+-- MAGIC - [ ] **6d SCD2 MERGE:** expire the changed `cap_dim_borrower` rows (`effective_to = 2026-11-30`, `is_current = false`) and insert new versions plus new borrowers in **one** MERGE (staged-union pattern).
+-- MAGIC - [ ] **6e Idempotency:** run the MERGEs again and show they change 0 rows.
+-- MAGIC - [ ] **6f Audit:** `DESCRIBE HISTORY`, and compare paid instalments now vs `VERSION AS OF` before the merge (time travel).
+-- MAGIC - [ ] **6g Optimise:** `OPTIMIZE` the clustered fact table.
+-- MAGIC - [ ] **6h Govern:** table/column comments, UC tags (`domain = finance`, `cap_pii`), and a masked view `cap_v_borrower_secure` driven by `is_account_group_member('cap_pii_readers')`.
+-- MAGIC
+-- MAGIC **Expected result:** Bronze borrowers 5,180 (+120) and repayments 143,239 (+150); `cap_silver_borrowers` 5,005; 150 cured instalments now paid; `cap_dim_borrower` 5,105 rows, 5,005 current, exactly one current row per borrower; a re-run MERGE updates 0 rows; time travel shows +150 paid instalments; e-mails masked in the secure view.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Your solution
+-- MAGIC %python
+-- MAGIC # Task 6 - Your solution
+-- MAGIC # 6a dbutils.fs.cp(...) then ingest_bronze(...)
+-- MAGIC # 6b/6c spark.sql("MERGE INTO ... USING ... ON ... WHEN MATCHED AND <changed> THEN UPDATE ... WHEN NOT MATCHED THEN INSERT *")
+-- MAGIC # 6d SCD2: USING (SELECT key AS merge_key, * FROM src UNION ALL SELECT NULL AS merge_key, src.* FROM src JOIN dim ... changed)
+-- MAGIC # 6f DESCRIBE HISTORY / VERSION AS OF   6g OPTIMIZE   6h COMMENT / SET TAGS / CREATE VIEW ... is_account_group_member
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Answer - incremental ingest and SCD1 MERGE
+-- MAGIC %python
+-- MAGIC # Task 6 - Answer (part 1)
+-- MAGIC # 6a Incremental ingest: new files arrive in landing; Auto Loader reads only those
+-- MAGIC for ds in ["borrowers", "repayments"]:
+-- MAGIC     for f in dbutils.fs.ls(f"{INCOMING}/day2/{ds}"):
+-- MAGIC         dbutils.fs.cp(f.path, f"{LANDING}/{ds}/{f.name}")
+-- MAGIC b_cnt = ingest_bronze("borrowers", "csv", {"header": "true"})
+-- MAGIC r_cnt = ingest_bronze("repayments", "csv", {"header": "true"})
+-- MAGIC check("T6a bronze_borrowers = day 1 + 120", b_cnt == EXPECTED["raw"]["borrowers"] + 120, f"{b_cnt:,}")
+-- MAGIC check("T6a bronze_repayments = day 1 + 150", r_cnt == EXPECTED["raw"]["repayments"] + 150, f"{r_cnt:,}")
+-- MAGIC
+-- MAGIC # Day-2 change sets, selected through the lineage column and cleaned with the Task 3 functions
+-- MAGIC DAY2_FILES = "%2026-12-01%"
+-- MAGIC clean_borrowers(spark.table(T("bronze_borrowers")).filter(F.col("_source_file").like(DAY2_FILES))) \
+-- MAGIC     .filter(BORROWER_RULE).createOrReplaceTempView("cap_day2_borrowers")
+-- MAGIC clean_repayments(spark.table(T("bronze_repayments")).filter(F.col("_source_file").like(DAY2_FILES))) \
+-- MAGIC     .createOrReplaceTempView("cap_day2_repayments")
+-- MAGIC
+-- MAGIC # 6b SCD1 upserts in Silver (current state only)
+-- MAGIC MERGE_SILVER_BORROWERS = f"""MERGE INTO {T('silver_borrowers')} t USING cap_day2_borrowers s ON t.borrower_id = s.borrower_id
+-- MAGIC WHEN MATCHED AND (t.annual_income IS DISTINCT FROM s.annual_income OR t.state <> s.state OR t.city <> s.city) THEN UPDATE SET *
+-- MAGIC WHEN NOT MATCHED THEN INSERT *"""
+-- MAGIC MERGE_SILVER_REPAYMENTS = f"""MERGE INTO {T('silver_repayments')} t USING cap_day2_repayments s ON t.payment_id = s.payment_id
+-- MAGIC WHEN MATCHED AND (t.amount_paid <> s.amount_paid OR t.paid_date IS DISTINCT FROM s.paid_date) THEN UPDATE SET *
+-- MAGIC WHEN NOT MATCHED THEN INSERT *"""
+-- MAGIC # 6c Upsert the fact table
+-- MAGIC MERGE_FACT_REPAYMENT = f"""MERGE INTO {T('fact_repayment')} t
+-- MAGIC USING (SELECT payment_id, loan_id, installment_no, CAST(date_format(due_date, 'yyyyMMdd') AS INT) AS due_date_key, due_date,
+-- MAGIC               paid_date, amount_due, amount_paid, days_late FROM cap_day2_repayments) s
+-- MAGIC ON t.payment_id = s.payment_id
+-- MAGIC WHEN MATCHED AND (t.amount_paid <> s.amount_paid OR t.paid_date IS DISTINCT FROM s.paid_date)
+-- MAGIC   THEN UPDATE SET t.paid_date = s.paid_date, t.amount_paid = s.amount_paid, t.days_late = s.days_late
+-- MAGIC WHEN NOT MATCHED THEN INSERT *"""
+-- MAGIC
+-- MAGIC fact_version_before = spark.sql(f"DESCRIBE HISTORY {T('fact_repayment')}").agg(F.max("version")).first()[0]
+-- MAGIC for label, stmt in [("silver_borrowers", MERGE_SILVER_BORROWERS), ("silver_repayments", MERGE_SILVER_REPAYMENTS),
+-- MAGIC                     ("fact_repayment", MERGE_FACT_REPAYMENT)]:
+-- MAGIC     m = spark.sql(stmt).first()
+-- MAGIC     print(f"MERGE {label:18s} updated={m.num_updated_rows:>4}  inserted={m.num_inserted_rows:>4}")
+-- MAGIC
+-- MAGIC check("T6b silver_borrowers = 4,985 + 20 new", spark.table(T("silver_borrowers")).count() == EXPECTED["silver"]["borrowers"] + 20)
+-- MAGIC check("T6b silver_repayments row count unchanged (upsert, no duplicates)", spark.table(T("silver_repayments")).count() == EXPECTED["silver"]["repayments"])
+-- MAGIC cured = spark.sql(f"""SELECT COUNT(*) FROM {T('fact_repayment')} t JOIN cap_day2_repayments s USING (payment_id)
+-- MAGIC                       WHERE t.amount_paid = t.amount_due AND t.paid_date = DATE'{AS_OF_STR}'""").first()[0]
+-- MAGIC check("T6c 150 cured instalments now paid in the fact", cured == EXPECTED["day2_changes"]["cured_payments"], f"{cured}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Answer - SCD2, idempotency, history, time travel
+-- MAGIC %python
+-- MAGIC # Task 6 - Answer (part 2)
+-- MAGIC # 6d SCD Type 2 in ONE MERGE: rows with merge_key match and expire the current version;
+-- MAGIC #    rows with merge_key = NULL never match and are inserted as the new version (plus brand-new borrowers).
+-- MAGIC CHANGED = "(d.annual_income IS DISTINCT FROM s.annual_income OR d.state <> s.state OR d.city <> s.city)"
+-- MAGIC SCD2_MERGE = f"""
+-- MAGIC MERGE INTO {T('dim_borrower')} d
+-- MAGIC USING (
+-- MAGIC   WITH src AS (
+-- MAGIC     SELECT borrower_id, concat_ws(' ', first_name, last_name) AS full_name, email, phone, dob, city, state, employment_type,
+-- MAGIC            annual_income, {INCOME_BAND} AS income_band, credit_score, {CREDIT_BAND} AS credit_band
+-- MAGIC     FROM cap_day2_borrowers)
+-- MAGIC   SELECT src.borrower_id AS merge_key, src.* FROM src
+-- MAGIC   UNION ALL
+-- MAGIC   SELECT NULL AS merge_key, src.* FROM src
+-- MAGIC   JOIN {T('dim_borrower')} cur ON cur.borrower_id = src.borrower_id AND cur.is_current
+-- MAGIC    AND (cur.annual_income IS DISTINCT FROM src.annual_income OR cur.state <> src.state OR cur.city <> src.city)
+-- MAGIC ) s
+-- MAGIC ON d.borrower_id = s.merge_key AND d.is_current
+-- MAGIC WHEN MATCHED AND {CHANGED} THEN UPDATE SET d.effective_to = DATE'{AS_OF_STR}', d.is_current = false
+-- MAGIC WHEN NOT MATCHED THEN INSERT (borrower_sk, borrower_id, full_name, email, phone, dob, city, state, employment_type,
+-- MAGIC      annual_income, income_band, credit_score, credit_band, effective_from, effective_to, is_current)
+-- MAGIC   VALUES (xxhash64(s.borrower_id, DATE'2026-12-01'), s.borrower_id, s.full_name, s.email, s.phone, s.dob, s.city, s.state,
+-- MAGIC      s.employment_type, s.annual_income, s.income_band, s.credit_score, s.credit_band, DATE'2026-12-01', DATE'9999-12-31', true)"""
+-- MAGIC m = spark.sql(SCD2_MERGE).first()
+-- MAGIC print(f"SCD2 MERGE dim_borrower  expired={m.num_updated_rows}  inserted={m.num_inserted_rows}")
+-- MAGIC
+-- MAGIC d = spark.sql(f"""SELECT COUNT(*) AS total, COUNT_IF(is_current) AS current_rows, COUNT(DISTINCT borrower_id) AS borrowers,
+-- MAGIC                      MAX(cnt) AS max_current_per_borrower
+-- MAGIC                   FROM {T('dim_borrower')} JOIN (SELECT borrower_id, COUNT_IF(is_current) cnt FROM {T('dim_borrower')} GROUP BY 1) USING (borrower_id)""").first()
+-- MAGIC check("T6d dim_borrower versions = 4,985 + 100 + 20", d.total == 5105, f"{d.total:,}")
+-- MAGIC check("T6d exactly one current row per borrower", d.current_rows == d.borrowers == 5005 and d.max_current_per_borrower == 1, str(d.asDict()))
+-- MAGIC display(spark.sql(f"""SELECT borrower_id, city, state, annual_income, effective_from, effective_to, is_current FROM {T('dim_borrower')}
+-- MAGIC   WHERE borrower_id = (SELECT MIN(borrower_id) FROM {T('dim_borrower')} WHERE NOT is_current) ORDER BY effective_from"""))
+-- MAGIC
+-- MAGIC # 6e Idempotency: the same change set applied again must change nothing
+-- MAGIC rerun = [spark.sql(s).first() for s in [MERGE_SILVER_BORROWERS, MERGE_SILVER_REPAYMENTS, MERGE_FACT_REPAYMENT, SCD2_MERGE]]
+-- MAGIC check("T6e re-running all MERGEs changes 0 rows", all(r.num_affected_rows == 0 for r in rerun), str([r.num_affected_rows for r in rerun]))
+-- MAGIC
+-- MAGIC # 6f Audit trail and time travel
+-- MAGIC display(spark.sql(f"DESCRIBE HISTORY {T('fact_repayment')}").select("version", "timestamp", "operation", "operationMetrics").orderBy("version"))
+-- MAGIC paid_before = spark.sql(f"SELECT COUNT_IF(amount_paid > 0) FROM {T('fact_repayment')} VERSION AS OF {fact_version_before}").first()[0]
+-- MAGIC paid_now = spark.sql(f"SELECT COUNT_IF(amount_paid > 0) FROM {T('fact_repayment')}").first()[0]
+-- MAGIC check("T6f time travel shows +150 paid instalments", paid_now - paid_before == 150, f"{paid_before:,} -> {paid_now:,}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Answer - optimise and govern
+-- MAGIC %python
+-- MAGIC # Task 6 - Answer (part 3)
+-- MAGIC # 6g Optimise: compact and (re)cluster the fact table on its clustering key
+-- MAGIC opt = spark.sql(f"OPTIMIZE {T('fact_repayment')}").select("metrics.numFilesAdded", "metrics.numFilesRemoved").first()
+-- MAGIC print(f"OPTIMIZE fact_repayment: files added={opt.numFilesAdded}, removed={opt.numFilesRemoved}")
+-- MAGIC check("T6g fact_repayment clustered by loan_id",
+-- MAGIC       spark.sql(f"DESCRIBE DETAIL {T('fact_repayment')}").first().clusteringColumns == ["loan_id"])
+-- MAGIC
+-- MAGIC # 6h Govern: documentation, classification tags, PII masking
+-- MAGIC spark.sql(f"ALTER TABLE {T('dim_borrower')} ALTER COLUMN email COMMENT 'PII: customer e-mail (masked in cap_v_borrower_secure)'")
+-- MAGIC spark.sql(f"ALTER TABLE {T('dim_borrower')} ALTER COLUMN phone COMMENT 'PII: customer mobile number (masked in cap_v_borrower_secure)'")
+-- MAGIC # 'domain' is a governed tag in this workspace (allowed values include finance); cap_* keys are free-form tags
+-- MAGIC spark.sql(f"ALTER TABLE {T('dim_borrower')} SET TAGS ('domain' = 'finance', 'cap_subject_area' = 'lending', 'cap_contains_pii' = 'true')")
+-- MAGIC spark.sql(f"ALTER TABLE {T('dim_borrower')} ALTER COLUMN email SET TAGS ('cap_pii' = 'email')")
+-- MAGIC spark.sql(f"ALTER TABLE {T('dim_borrower')} ALTER COLUMN phone SET TAGS ('cap_pii' = 'phone')")
+-- MAGIC spark.sql(f"""CREATE OR REPLACE VIEW {T('v_borrower_secure')}
+-- MAGIC COMMENT 'Capstone: analyst-facing borrower view - PII masked unless the user is in cap_pii_readers' AS
+-- MAGIC SELECT borrower_sk, borrower_id,
+-- MAGIC   CASE WHEN is_account_group_member('cap_pii_readers') THEN email ELSE regexp_replace(email, '^(.).*(@.*)$', '$1*****$2') END AS email,
+-- MAGIC   CASE WHEN is_account_group_member('cap_pii_readers') THEN phone ELSE concat(left(phone, 3), '******', right(phone, 4)) END AS phone,
+-- MAGIC   city, state, employment_type, income_band, credit_band, effective_from, effective_to, is_current
+-- MAGIC FROM {T('dim_borrower')}""")
+-- MAGIC # In production you would also run, for example:
+-- MAGIC #   GRANT SELECT ON VIEW <catalog>.<schema>.cap_v_borrower_secure TO `risk_analysts`;
+-- MAGIC #   (and grant nothing on cap_dim_borrower itself to analysts)
+-- MAGIC
+-- MAGIC tags = spark.sql(f"""SELECT column_name, tag_name, tag_value FROM {CATALOG}.information_schema.column_tags
+-- MAGIC                      WHERE schema_name = '{SCHEMA}' AND table_name = '{PREFIX}dim_borrower'""").collect()
+-- MAGIC check("T6h PII column tags applied", {(t.column_name, t.tag_value) for t in tags} >= {("email", "email"), ("phone", "phone")})
+-- MAGIC is_reader = spark.sql("SELECT is_account_group_member('cap_pii_readers')").first()[0]
+-- MAGIC masked = spark.sql(f"SELECT COUNT_IF(email LIKE '%*****@%') AS m, COUNT(*) AS n FROM {T('v_borrower_secure')}").first()
+-- MAGIC check("T6h e-mails masked for non-PII readers", is_reader or masked.m == masked.n, f"{masked.m:,} of {masked.n:,} masked")
+-- MAGIC display(spark.sql(f"SELECT * FROM {T('v_borrower_secure')} WHERE is_current LIMIT 5"))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 6: Justification
+-- MAGIC %md
+-- MAGIC ### Task 6 — Justification
+-- MAGIC * **Incremental, not full reload:** Auto Loader's checkpoint reads only the two new files, so the daily cost depends on the size of the change (270 rows), not of the history (160k rows and growing).
+-- MAGIC * **MERGE with a "really changed" condition** (`IS DISTINCT FROM` handles NULLs) makes the job **idempotent**: if the job is retried after a failure, re-applying the same file changes 0 rows instead of creating duplicates or rewriting files. 6e proves it.
+-- MAGIC * **SCD1 in Silver, SCD2 in the model:** Silver holds the current truth for operations, while the dimension keeps history for analytics and audit. The *staged union* SCD2 pattern expires and inserts in a single atomic MERGE, so a reader never sees a borrower with zero or two current rows.
+-- MAGIC * **Delta history + time travel** give an audit trail for free: who changed what, when, and with which metrics. You can reproduce yesterday's board pack with `VERSION AS OF`, and use `RESTORE` to roll back a bad load.
+-- MAGIC * **OPTIMIZE on a liquid-clustered table** compacts small files from frequent MERGEs. In production, enable predictive optimisation so Databricks schedules this automatically.
+-- MAGIC * **Governance in the build, not after it:** comments and tags make data discoverable and classifiable (and can drive ABAC policies); the secure view keeps PII masked for everyone outside `cap_pii_readers` with one access rule. *Note:* `domain` is a governed tag here, so its value must be one of the allowed values (`finance`).
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 7: Gold layer, reconciliation and scorecard
+-- MAGIC %md
+-- MAGIC ## Task 7 — Gold layer, reconciliation and capstone scorecard (M04 + M06) · 10 min
+-- MAGIC
+-- MAGIC Publish the board-pack tables, but **only after reconciling** them with the source's independent control totals.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC - [ ] Create `cap_gold_portfolio_kpis` (one row), `cap_gold_risk_by_grade`, `cap_gold_dpd_buckets` and `cap_gold_vintage` from `cap_v_loan_status` (with table comments).
+-- MAGIC - [ ] Reconcile the KPIs with `EXPECTED['day2']`, and check that the grade and bucket tables add up to the portfolio totals.
+-- MAGIC - [ ] Run the scorecard: every layer, count and KPI in one PASS/FAIL table.
+-- MAGIC
+-- MAGIC **Expected result (day 2):** DPD buckets `0. Current 11,059`, `1. 1-30 188`, `2. 31-60 24`, `3. 61-90 37`, `4. 90+ 692`; Gross NPA **8.27%** (down from 8.43%); PAR30 8.86%; collection efficiency 95.94%; 6,800 active loans; scorecard 100% PASS.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 7: Your solution
+-- MAGIC %python
+-- MAGIC # Task 7 - Your solution
+-- MAGIC # spark.sql(f"CREATE OR REPLACE TABLE {T('gold_portfolio_kpis')} COMMENT '...' AS SELECT ... FROM {T('v_loan_status')}")
+-- MAGIC # ... gold_risk_by_grade, gold_dpd_buckets, gold_vintage, then reconcile with EXPECTED['day2']
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 7: Answer - Gold tables and reconciliation
+-- MAGIC %python
+-- MAGIC # Task 7 - Answer
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('gold_portfolio_kpis')}
+-- MAGIC COMMENT 'Capstone gold: board-pack lending KPIs as of the reporting date (reconciled)' AS
+-- MAGIC SELECT DATE'{AS_OF_STR}' AS as_of_date, * FROM ({KPI_SQL})""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('gold_risk_by_grade')} COMMENT 'Capstone gold: exposure and asset quality by risk grade' AS
+-- MAGIC SELECT risk_grade, COUNT(*) AS loans, SUM(principal) AS disbursed, ROUND(SUM(outstanding_principal), 2) AS outstanding,
+-- MAGIC        ROUND(100 * SUM(principal * interest_rate) / SUM(principal), 2) AS weighted_rate_pct,
+-- MAGIC        COUNT_IF(dpd > 90) AS npa_loans,
+-- MAGIC        ROUND(100 * SUM(CASE WHEN dpd > 90 THEN outstanding_principal ELSE 0 END) / SUM(outstanding_principal), 2) AS gross_npa_pct
+-- MAGIC FROM {T('v_loan_status')} GROUP BY risk_grade""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('gold_dpd_buckets')} COMMENT 'Capstone gold: DPD bucket distribution' AS
+-- MAGIC SELECT dpd_bucket, COUNT(*) AS loans, ROUND(SUM(outstanding_principal), 2) AS outstanding,
+-- MAGIC        ROUND(100 * SUM(outstanding_principal) / SUM(SUM(outstanding_principal)) OVER (), 2) AS pct_of_outstanding
+-- MAGIC FROM {T('v_loan_status')} GROUP BY dpd_bucket""")
+-- MAGIC
+-- MAGIC spark.sql(f"""CREATE OR REPLACE TABLE {T('gold_vintage')} COMMENT 'Capstone gold: delinquency by disbursement quarter' AS
+-- MAGIC SELECT d.quarter AS vintage, COUNT(*) AS loans, SUM(s.principal) AS disbursed,
+-- MAGIC        ROUND(100 * COUNT_IF(s.dpd > 30) / COUNT(*), 2) AS dpd30_plus_pct,
+-- MAGIC        ROUND(100 * COUNT_IF(s.dpd > 90) / COUNT(*), 2) AS npa_pct
+-- MAGIC FROM {T('v_loan_status')} s JOIN {T('dim_date')} d ON s.disbursed_date_key = d.date_key GROUP BY d.quarter""")
+-- MAGIC
+-- MAGIC # ---- reconciliation ----
+-- MAGIC kpi = spark.table(T("gold_portfolio_kpis")).first().asDict()
+-- MAGIC validate_kpis(kpi, EXPECTED["day2"], "T7 day-2")
+-- MAGIC check("T7 gross NPA improved after collections", float(kpi["gross_npa_pct"]) < EXPECTED["day1"]["npa_pct"],
+-- MAGIC       f"{EXPECTED['day1']['npa_pct']}% -> {kpi['gross_npa_pct']}%")
+-- MAGIC rg = spark.sql(f"SELECT SUM(loans) l, SUM(outstanding) o, SUM(npa_loans) n FROM {T('gold_risk_by_grade')}").first()
+-- MAGIC check("T7 risk_by_grade adds up to the portfolio", rg.l == kpi["total_loans"] and rg.n == kpi["npa_loans"]
+-- MAGIC       and abs(float(rg.o) - float(kpi["total_outstanding"])) < 1)
+-- MAGIC bk = spark.sql(f"SELECT SUM(loans) l, SUM(pct_of_outstanding) p FROM {T('gold_dpd_buckets')}").first()
+-- MAGIC check("T7 dpd_buckets add up to the portfolio", bk.l == kpi["total_loans"] and abs(float(bk.p) - 100) < 0.05)
+-- MAGIC check("T7 vintage covers every loan", spark.sql(f"SELECT SUM(loans) FROM {T('gold_vintage')}").first()[0] == kpi["total_loans"])
+-- MAGIC
+-- MAGIC display(spark.table(T("gold_portfolio_kpis")))
+-- MAGIC display(spark.table(T("gold_risk_by_grade")).orderBy("risk_grade"))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 7: Capstone scorecard
+-- MAGIC %python
+-- MAGIC # Capstone scorecard - re-derives every deliverable from the tables themselves (works even after a session restart)
+-- MAGIC with open(f"{BASE}/_expected.json") as f:
+-- MAGIC     EXP = json.load(f)
+-- MAGIC def cnt(t): return spark.table(T(t)).count()
+-- MAGIC gold = spark.table(T("gold_portfolio_kpis")).first()
+-- MAGIC scorecard = [
+-- MAGIC     ("Bronze", "cap_bronze_borrowers rows", EXP["raw"]["borrowers"] + 120, cnt("bronze_borrowers")),
+-- MAGIC     ("Bronze", "cap_bronze_loans rows", EXP["raw"]["loans"], cnt("bronze_loans")),
+-- MAGIC     ("Bronze", "cap_bronze_repayments rows", EXP["raw"]["repayments"] + 150, cnt("bronze_repayments")),
+-- MAGIC     ("Silver", "cap_silver_borrowers rows", EXP["silver"]["borrowers"] + 20, cnt("silver_borrowers")),
+-- MAGIC     ("Silver", "cap_silver_loans rows", EXP["silver"]["loans"], cnt("silver_loans")),
+-- MAGIC     ("Silver", "cap_silver_repayments rows", EXP["silver"]["repayments"], cnt("silver_repayments")),
+-- MAGIC     ("Silver", "cap_quarantine_borrowers rows", EXP["silver"]["borrowers_quarantine"], cnt("quarantine_borrowers")),
+-- MAGIC     ("Silver", "cap_quarantine_loans rows", EXP["silver"]["loans_quarantine"], cnt("quarantine_loans")),
+-- MAGIC     ("Model", "cap_dim_borrower versions", 5105, cnt("dim_borrower")),
+-- MAGIC     ("Model", "cap_dim_borrower current rows", 5005, spark.table(T("dim_borrower")).filter("is_current").count()),
+-- MAGIC     ("Model", "cap_fact_loan rows", EXP["silver"]["loans"], cnt("fact_loan")),
+-- MAGIC     ("Model", "cap_fact_repayment rows", EXP["silver"]["repayments"], cnt("fact_repayment")),
+-- MAGIC     ("Gold", "total_disbursed", EXP["total_disbursed"], float(gold.total_disbursed)),
+-- MAGIC     ("Gold", "total_outstanding (rounded)", round(EXP["day2"]["total_outstanding"]), round(float(gold.total_outstanding))),
+-- MAGIC     ("Gold", "active_loans", EXP["day2"]["active_loans"], gold.active_loans),
+-- MAGIC     ("Gold", "npa_loans", EXP["day2"]["npa_loans"], gold.npa_loans),
+-- MAGIC     ("Gold", "gross_npa_pct", EXP["day2"]["npa_pct"], float(gold.gross_npa_pct)),
+-- MAGIC     ("Gold", "par30_pct", EXP["day2"]["par30_pct"], float(gold.par30_pct)),
+-- MAGIC     ("Gold", "collection_efficiency_pct", EXP["day2"]["collection_efficiency_pct"], float(gold.collection_efficiency_pct)),
+-- MAGIC ]
+-- MAGIC rows = [(layer, item, str(e), str(a), "PASS" if abs(float(e) - float(a)) <= 1 and (abs(float(e) - float(a)) < 0.005 or "outstanding" in item) else "FAIL")
+-- MAGIC         for layer, item, e, a in scorecard]
+-- MAGIC score_df = spark.createDataFrame(rows, "layer STRING, check STRING, expected STRING, actual STRING, status STRING")
+-- MAGIC display(score_df)
+-- MAGIC passed = sum(r[4] == "PASS" for r in rows)
+-- MAGIC print(f"Capstone scorecard: {passed}/{len(rows)} PASS  ({100 * passed / len(rows):.0f}%)")
+-- MAGIC assert passed == len(rows), "Some scorecard checks failed - review the FAIL rows above."
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Task 7: Justification
+-- MAGIC %md
+-- MAGIC ### Task 7 — Justification
+-- MAGIC * **Reconcile before publish:** finance and risk numbers go to the board and the regulator. A Gold table that does not reconcile with independent control totals must not be released. In a Lakeflow Job this cell is the gate task: if it fails, the dashboard refresh task does not run.
+-- MAGIC * **Internal consistency checks** (grades and buckets add up to the portfolio) catch join fan-out and filter bugs that a single total would hide.
+-- MAGIC * **Small Gold tables, fully recomputed:** a few hundred rows are cheaper to rebuild than to merge, and recomputing removes any drift. They are good candidates for **materialized views** in production.
+-- MAGIC * **Business reading:** collections cured 150 EMIs, which moved 58 loans back to Current and reduced Gross NPA from 8.43% to 8.27%. Collection efficiency rose to 95.94%.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,12. Production implementation
+-- MAGIC %md
+-- MAGIC ## 12. Approach to production implementation (read-along)
+-- MAGIC
+-- MAGIC The notebook proves the logic. Production adds **automation, environments, testing, monitoring and security**.
+-- MAGIC
+-- MAGIC ### 12.1 Orchestration: Lakeflow Job DAG (daily 06:00 IST)
+-- MAGIC
+-- MAGIC ```
+-- MAGIC             +-----------------+
+-- MAGIC             | 01_bronze_ingest|  Auto Loader availableNow (3 feeds in parallel tasks)
+-- MAGIC             +--------+--------+
+-- MAGIC                      v
+-- MAGIC             +-----------------+
+-- MAGIC             | 02_silver_clean |  type / dedup / quarantine / SCD1 MERGE
+-- MAGIC             +--------+--------+
+-- MAGIC                      v
+-- MAGIC             +-----------------+
+-- MAGIC             | 03_model_merge  |  facts MERGE + dim_borrower SCD2
+-- MAGIC             +--------+--------+
+-- MAGIC                      v
+-- MAGIC             +-----------------+      on failure: e-mail / Slack, no publish
+-- MAGIC             | 04_gold_reconcile| ---> (gate: control totals + DQ thresholds)
+-- MAGIC             +--------+--------+
+-- MAGIC                      v
+-- MAGIC             +-----------------+
+-- MAGIC             | 05_publish      |  refresh dashboard + notify stakeholders
+-- MAGIC             +-----------------+
+-- MAGIC ```
+-- MAGIC * File-arrival trigger on `landing/` or a cron schedule; job parameters `catalog`, `schema`, `volume` (same widgets as this notebook).
+-- MAGIC * Serverless job compute; task retries (2, with back-off) on ingestion; a timeout per task; a run-as **service principal**, never a person.
+-- MAGIC
+-- MAGIC ### 12.2 Declarative Automation Bundle (`databricks.yml`, excerpt)
+-- MAGIC
+-- MAGIC ```yaml
+-- MAGIC bundle:
+-- MAGIC   name: lendwise-lakehouse
+-- MAGIC include:
+-- MAGIC   - resources/*.yml
+-- MAGIC targets:
+-- MAGIC   dev:   { mode: development, default: true, variables: { catalog: lendwise_dev } }
+-- MAGIC   test:  { variables: { catalog: lendwise_test } }
+-- MAGIC   prod:
+-- MAGIC     mode: production
+-- MAGIC     variables: { catalog: lendwise_prod }
+-- MAGIC     run_as: { service_principal_name: "sp-lendwise-prod" }
+-- MAGIC variables:
+-- MAGIC   catalog: { default: lendwise_dev }
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ```yaml
+-- MAGIC # resources/lendwise_daily.job.yml (excerpt)
+-- MAGIC resources:
+-- MAGIC   jobs:
+-- MAGIC     lendwise_daily:
+-- MAGIC       name: lendwise-daily-${bundle.target}
+-- MAGIC       schedule: { quartz_cron_expression: "0 0 6 * * ?", timezone_id: "Asia/Kolkata" }
+-- MAGIC       parameters:
+-- MAGIC         - { name: catalog, default: "${var.catalog}" }
+-- MAGIC         - { name: schema,  default: lending }
+-- MAGIC       email_notifications: { on_failure: ["data-platform@lendwise.example"] }
+-- MAGIC       tasks:
+-- MAGIC         - task_key: bronze
+-- MAGIC           notebook_task: { notebook_path: ../src/notebooks/01_bronze_ingest.py }
+-- MAGIC           max_retries: 2
+-- MAGIC         - task_key: silver
+-- MAGIC           depends_on: [{ task_key: bronze }]
+-- MAGIC           notebook_task: { notebook_path: ../src/notebooks/02_silver_clean.py }
+-- MAGIC         - task_key: model
+-- MAGIC           depends_on: [{ task_key: silver }]
+-- MAGIC           notebook_task: { notebook_path: ../src/notebooks/03_model_merge.py }
+-- MAGIC         - task_key: gold_reconcile
+-- MAGIC           depends_on: [{ task_key: model }]
+-- MAGIC           notebook_task: { notebook_path: ../src/notebooks/04_gold_reconcile.py }
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### 12.3 CI/CD flow
+-- MAGIC
+-- MAGIC | Stage | Trigger | Steps |
+-- MAGIC | --- | --- | --- |
+-- MAGIC | Pull request | push to feature branch | `ruff` lint → `pytest tests/unit` (finance.py, quality.py) → `databricks bundle validate -t test` |
+-- MAGIC | Merge to main | PR approved | `bundle deploy -t test` → run the job on `fixtures/` → integration tests assert the control totals |
+-- MAGIC | Release | tag `v*` + approval | `bundle deploy -t prod` (service principal) → smoke-run → tag the release |
+-- MAGIC
+-- MAGIC ### 12.4 Declarative alternative: Lakeflow Spark Declarative Pipelines (SDP)
+-- MAGIC
+-- MAGIC | Notebook step | SDP equivalent |
+-- MAGIC | --- | --- |
+-- MAGIC | `ingest_bronze` + checkpoints | `CREATE OR REFRESH STREAMING TABLE bronze_loans AS SELECT * FROM STREAM read_files(...)` |
+-- MAGIC | `check()` + quarantine | Expectations: `CONSTRAINT valid_principal EXPECT (principal > 0) ON VIOLATION DROP ROW` (+ a quarantine flow) |
+-- MAGIC | SCD1 / SCD2 MERGE | `AUTO CDC ... STORED AS SCD TYPE 1` / `STORED AS SCD TYPE 2` (no hand-written MERGE) |
+-- MAGIC | Gold tables | Materialized views, refreshed incrementally |
+-- MAGIC | Retries, lineage, DQ metrics | Built into the pipeline event log and UI |
+-- MAGIC
+-- MAGIC Recommended: use SDP for Bronze → Silver → Gold, and keep reconciliation and publishing as job tasks around the pipeline.
+-- MAGIC
+-- MAGIC ### 12.5 Operate: monitoring, quality, cost, security
+-- MAGIC
+-- MAGIC | Area | Production control |
+-- MAGIC | --- | --- |
+-- MAGIC | Data quality | Quarantine row counts and expectation metrics trended daily; alert if quarantine > 1% of a feed |
+-- MAGIC | Freshness and anomalies | Data Quality Monitoring on Gold tables (freshness, completeness); SQL alert when Gross NPA moves > 50 bps day over day |
+-- MAGIC | Job health | Job failure notifications, run duration SLA, system tables (`system.lakeflow.*`) for history |
+-- MAGIC | Performance | Liquid clustering + predictive optimisation; Photon; avoid Python UDFs on large tables |
+-- MAGIC | Cost | Serverless jobs, `availableNow` triggers, tags on jobs for chargeback, `system.billing.usage` dashboards |
+-- MAGIC | Security | UC grants to groups only; analysts read `v_borrower_secure` / Gold; PII tags drive ABAC column masks; secrets in secret scopes |
+-- MAGIC | Audit and recovery | Delta history and time travel; `RESTORE` for bad loads; retention aligned with regulatory record-keeping |
+-- MAGIC | Disaster recovery | Landing and Bronze are the replay source; bundle + Git make the code reproducible in another workspace |
+-- MAGIC
+-- MAGIC ### 12.6 Go-live checklist
+-- MAGIC - [ ] KPI definitions signed off by Risk and Finance (glossary in section 1)
+-- MAGIC - [ ] Unit + integration tests green in CI; bundle deployed to test and prod
+-- MAGIC - [ ] Job runs as a service principal with least-privilege grants
+-- MAGIC - [ ] Reconciliation gate and DQ alerts tested by injecting a bad file
+-- MAGIC - [ ] Dashboard and Genie space point to Gold tables and the secure view only
+-- MAGIC - [ ] Runbook: re-run, backfill (`full_refresh`), restore, and contact owners documented
+
+-- COMMAND ----------
+
+-- DBTITLE 1,13. Wrap-up and stretch goals
+-- MAGIC %md
+-- MAGIC ## 13. Wrap-up, debrief questions and stretch goals
+-- MAGIC
+-- MAGIC ### What you built
+-- MAGIC Three raw feeds → 3 Bronze tables → 3 Silver tables + 2 quarantine tables → a 5-table star schema with SCD2 → a governed loan-status view and a masked PII view → 4 reconciled Gold tables. Every step is validated, re-runnable and mapped to a production design.
+-- MAGIC
+-- MAGIC ### Debrief questions (5 minutes)
+-- MAGIC 1. Why would deleting the 70 rejected loans be worse than quarantining them? Who should own fixing them?
+-- MAGIC 2. A borrower moved from Pune to Bengaluru. Which report changes when you use `is_current`, and which when you join on the version valid at disbursement?
+-- MAGIC 3. The job failed halfway through Task 6 and was retried. Why is the result still correct?
+-- MAGIC 4. Which steps would you move into a Lakeflow Spark Declarative Pipeline, and what would you gain?
+-- MAGIC 5. Gross NPA fell 16 bps. Which evidence (history, time travel, lineage) would you show the auditor?
+-- MAGIC
+-- MAGIC ### Stretch goals (if you finish early)
+-- MAGIC * **Point-in-time join:** add `borrower_sk` to `fact_loan` using the dimension version valid on `disbursed_date`.
+-- MAGIC * **Roll-rate matrix:** compare day-1 and day-2 DPD buckets with `VERSION AS OF` to show how many loans moved between buckets.
+-- MAGIC * **Dashboard:** build an AI/BI dashboard on the Gold tables (KPI counters, DPD bar, vintage line) and a Genie space on `cap_v_loan_status`.
+-- MAGIC * **Job:** orchestrate Tasks 2–7 as a Lakeflow Job with the DAG from section 12.1.
+-- MAGIC * **SDP:** re-implement Bronze and Silver as streaming tables with expectations, and the SCD2 dimension with `AUTO CDC`.
+-- MAGIC * **ML bridge (M09 preview):** use `cap_v_loan_status` + `cap_dim_borrower` features to train a default-probability model and compare it with the grade-based PD.
