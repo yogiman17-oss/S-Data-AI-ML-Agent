@@ -1,0 +1,348 @@
+-- Databricks notebook source
+-- MAGIC %md
+-- MAGIC # Databricks Apps: front end for the Multi-Agent Medallion notebook
+-- MAGIC
+-- MAGIC This lab turns the notebook **Multi-Agent OpenAI** into a Databricks App. The app is a Streamlit page (HTML and CSS design) with one form field for every widget of the notebook. When you press **Run agents** it starts the notebook as a job run and shows the agent solutions below the form.
+-- MAGIC
+-- MAGIC ```
+-- MAGIC Streamlit app  --run_now(parameters)-->  Job  -->  notebook Multi-Agent OpenAI (app_mode=chain)
+-- MAGIC       ^                                                         |
+-- MAGIC       +------------ dbutils.notebook.exit(JSON result) ---------+
+-- MAGIC ```
+-- MAGIC
+-- MAGIC Why a job: the agents write Bronze, Silver and Gold tables and a dashboard, so they must run with the job owner's rights, not with the app's service principal. The app only needs the right to run that one job.
+-- MAGIC
+-- MAGIC Source files (folder `multi-agent-medallion-app`):
+-- MAGIC
+-- MAGIC | File | Purpose |
+-- MAGIC | --- | --- |
+-- MAGIC | `app.py` | Streamlit form and result pages |
+-- MAGIC | `runner.py` | starts the job, polls it, reads the notebook result |
+-- MAGIC | `assets/style.css`, `assets/*.html` | the design (CSS and HTML templates) |
+-- MAGIC | `app.yaml`, `requirements.txt` | how Databricks Apps starts the app |
+-- MAGIC
+-- MAGIC Steps: 1 configure, 2 create the job, 3 let the app run the job, 4 test the UI, 5 deploy, 6 smoke test, 7 summary.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,1. Configure task
+-- MAGIC %md
+-- MAGIC ## 1. Configure
+-- MAGIC
+-- MAGIC **Task.** Set the names used in all later steps and prepare a small PASS/FAIL helper.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Run the next cell. It creates the widgets and prints the notebook, the app source folder and the app.
+-- MAGIC 2. Check that the Multi-Agent notebook and the app source folder exist.
+-- MAGIC
+-- MAGIC **Expected result.** Three `PASS` lines: the notebook exists, the source folder holds `app.py`, `runner.py`, `app.yaml`, `requirements.txt` and the four files in `assets/`, and the app exists.
+-- MAGIC
+-- MAGIC **Reference answer.** The job name in widget 2 must be identical to `JOB_NAME` in `app.yaml`, because the app finds the job by that name instead of a hard-coded id. Names come from widgets so the lab can be moved to another workspace.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,1. Configure
+-- MAGIC %python
+-- MAGIC import ast, json, os, re, sys, time
+-- MAGIC from datetime import timedelta
+-- MAGIC from databricks.sdk import WorkspaceClient
+-- MAGIC from databricks.sdk.service import jobs as J
+-- MAGIC from databricks.sdk.service.apps import AppDeployment
+-- MAGIC from databricks.sdk.service.workspace import ExportFormat
+-- MAGIC
+-- MAGIC W = WorkspaceClient()
+-- MAGIC ME = W.current_user.me().user_name
+-- MAGIC dbutils.widgets.text("app_name", "multi-agent-medallion", "1. App name")
+-- MAGIC dbutils.widgets.text("job_name", "Multi-Agent Medallion (App)", "2. Job name (same as JOB_NAME in app.yaml)")
+-- MAGIC dbutils.widgets.text("agents_notebook", "", "3. Multi-Agent notebook path (blank = Labs/Multi-Agent OpenAI)")
+-- MAGIC dbutils.widgets.text("app_source_folder", "", "4. App source folder (blank = home/multi-agent-medallion-app)")
+-- MAGIC dbutils.widgets.text("smoke_prompt", "sales-csv", "5. Smoke test prompt")
+-- MAGIC dbutils.widgets.dropdown("smoke_agent", "4_gold", ["1_data_source", "2_bronze", "3_silver", "4_gold", "5_dashboard"], "6. Smoke test agent")
+-- MAGIC dbutils.widgets.dropdown("run_smoke_test", "yes", ["yes", "no"], "7. Run the smoke test (starts a real job run)")
+-- MAGIC
+-- MAGIC APP = dbutils.widgets.get("app_name").strip()
+-- MAGIC JOB_NAME = dbutils.widgets.get("job_name").strip()
+-- MAGIC NB = dbutils.widgets.get("agents_notebook").strip() or f"/Users/{ME}/2. Sessions/1. Data & AI/Labs/Multi-Agent OpenAI"
+-- MAGIC SRC = dbutils.widgets.get("app_source_folder").strip() or f"/Workspace/Users/{ME}/multi-agent-medallion-app"
+-- MAGIC RESULTS = []
+-- MAGIC
+-- MAGIC def check(name, ok, detail=""):
+-- MAGIC     RESULTS.append((name, "PASS" if ok else "FAIL", str(detail)))
+-- MAGIC     print(("PASS" if ok else "FAIL"), "-", name, ("| " + str(detail)) if detail != "" else "")
+-- MAGIC
+-- MAGIC print("notebook :", NB)
+-- MAGIC print("source   :", SRC)
+-- MAGIC print("app      :", APP, "| job:", JOB_NAME)
+-- MAGIC
+-- MAGIC REQUIRED = ["app.py", "runner.py", "app.yaml", "requirements.txt", "assets/style.css", "assets/hero.html",
+-- MAGIC             "assets/agent_card.html", "assets/chip.html", "assets/kpi.html"]
+-- MAGIC try:
+-- MAGIC     W.workspace.get_status(NB)
+-- MAGIC     nb_ok = True
+-- MAGIC except Exception:
+-- MAGIC     nb_ok = False
+-- MAGIC check("CONFIG the Multi-Agent notebook exists", nb_ok, NB)
+-- MAGIC missing = [f for f in REQUIRED if not os.path.exists(f"{SRC}/{f}")]
+-- MAGIC check("CONFIG the app source folder has all 9 files", not missing, f"missing: {missing}" if missing else "")
+-- MAGIC try:
+-- MAGIC     app_info = W.apps.get(APP)
+-- MAGIC     check("CONFIG the app exists", True, f"{app_info.name}, service principal {app_info.service_principal_client_id}")
+-- MAGIC except Exception as e:
+-- MAGIC     check("CONFIG the app exists", False, str(e)[:150])
+
+-- COMMAND ----------
+
+-- DBTITLE 1,2. Job task
+-- MAGIC %md
+-- MAGIC ## 2. Create the job that runs the notebook
+-- MAGIC
+-- MAGIC **Task.** Create (or update) one serverless job whose only task is the Multi-Agent notebook. The app starts this job and passes the form values as parameters.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Look for a job with the name from widget 2. Update it when it exists, create it otherwise.
+-- MAGIC 2. Read the job back and confirm its task points to the notebook.
+-- MAGIC 3. Confirm that every widget of the notebook can be set from the app: the app form fields must equal the notebook widgets.
+-- MAGIC
+-- MAGIC **Expected result.** Exactly one job with that name, running `Multi-Agent OpenAI`; the 14 notebook widgets equal the 14 parameters sent by `app.py`.
+-- MAGIC
+-- MAGIC **Reference answer.** Looking the job up by name makes the cell repeatable (no second job on a re-run). The widget comparison reads the real notebook source and the real `app.py` instead of a list typed here, so adding a widget to the notebook without adding a form field is caught.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,2. Create the job
+-- MAGIC %python
+-- MAGIC settings = dict(name=JOB_NAME, max_concurrent_runs=5,
+-- MAGIC                 tasks=[J.Task(task_key="run_agents", notebook_task=J.NotebookTask(notebook_path=NB, base_parameters={"app_mode": "off"}))])
+-- MAGIC found = list(W.jobs.list(name=JOB_NAME))
+-- MAGIC if found:
+-- MAGIC     JOB_ID = found[0].job_id
+-- MAGIC     W.jobs.reset(JOB_ID, J.JobSettings(**settings))
+-- MAGIC     print("updated job", JOB_ID)
+-- MAGIC else:
+-- MAGIC     JOB_ID = W.jobs.create(**settings).job_id
+-- MAGIC     print("created job", JOB_ID)
+-- MAGIC
+-- MAGIC job = W.jobs.get(JOB_ID)
+-- MAGIC check("JOB exactly one job has this name", len(list(W.jobs.list(name=JOB_NAME))) == 1)
+-- MAGIC check("JOB its task runs the Multi-Agent notebook", job.settings.tasks[0].notebook_task.notebook_path == NB)
+-- MAGIC
+-- MAGIC # the notebook widgets (read from the real notebook source) must equal the parameters sent by app.py
+-- MAGIC source = W.workspace.export(NB, format=ExportFormat.SOURCE).content
+-- MAGIC import base64
+-- MAGIC nb_src = base64.b64decode(source).decode("utf-8")
+-- MAGIC nb_widgets = set(re.findall(r'dbutils\.widgets\.(?:text|dropdown)\("(\w+)"', nb_src))
+-- MAGIC app_src = open(f"{SRC}/app.py", encoding="utf-8").read()
+-- MAGIC params_block = app_src.split("params = {")[1].split("}\n")[0]
+-- MAGIC app_params = set(re.findall(r'"(\w+)":', params_block))
+-- MAGIC check("JOB notebook widgets = parameters sent by app.py", nb_widgets == app_params, f"{len(nb_widgets)} vs {len(app_params)}; only notebook: {nb_widgets - app_params}; only app: {app_params - nb_widgets}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,3. Permission task
+-- MAGIC %md
+-- MAGIC ## 3. Let the app run the job
+-- MAGIC
+-- MAGIC **Task.** Give the app's service principal the right to run the job and nothing more.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Read the app's service principal (application id) from the app.
+-- MAGIC 2. Grant it `CAN_MANAGE_RUN` on the job.
+-- MAGIC 3. Read the job permissions back.
+-- MAGIC
+-- MAGIC **Expected result.** The job permission list contains the app's service principal with `CAN_MANAGE_RUN`.
+-- MAGIC
+-- MAGIC **Reference answer.** `CAN_MANAGE_RUN` lets the app start runs and read their output, but not edit or delete the job. The job itself runs as its owner, so the Bronze, Silver and Gold tables and the dashboard are created with the owner's rights; the app never receives rights on the data.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,3. Grant run permission
+-- MAGIC %python
+-- MAGIC sp = W.apps.get(APP).service_principal_client_id
+-- MAGIC W.jobs.update_permissions(str(JOB_ID), access_control_list=[
+-- MAGIC     J.JobAccessControlRequest(service_principal_name=sp, permission_level=J.JobPermissionLevel.CAN_MANAGE_RUN)])
+-- MAGIC acl = W.jobs.get_permissions(str(JOB_ID)).access_control_list
+-- MAGIC levels = [p.permission_level.value for a in acl if a.service_principal_name == sp for p in a.all_permissions]
+-- MAGIC check("PERMISSION app service principal has CAN_MANAGE_RUN on the job", "CAN_MANAGE_RUN" in levels, f"{sp}: {levels}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,4. UI test task
+-- MAGIC %md
+-- MAGIC ## 4. Test the front end before deploying
+-- MAGIC
+-- MAGIC **Task.** Run the Streamlit page in a test harness with a fake `runner`, press **Run agents**, and check the page.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Install `streamlit` in this notebook (the same version as `requirements.txt`).
+-- MAGIC 2. Load `app.py` with Streamlit's `AppTest`, using a fake job runner that returns a sample result.
+-- MAGIC 3. Check the form, the parameters sent when the button is pressed, and the agent solutions shown below the form.
+-- MAGIC
+-- MAGIC **Expected result.** No exception; 14 parameters are sent (the 14 notebook widgets); the page shows one agent card per executed agent and the result tabs.
+-- MAGIC
+-- MAGIC **Reference answer.** The fake runner removes everything outside the page (job, permissions, network), so a failure here is a bug in `app.py` or in the HTML and CSS templates. The sample result has four agents (Gold run), so exactly four cards must appear: 3 dependencies plus the requested agent.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,4. UI test
+-- MAGIC %python
+-- MAGIC import subprocess, types
+-- MAGIC req = open(f"{SRC}/requirements.txt").read()
+-- MAGIC streamlit_pin = re.search(r"streamlit==[\w.]+", req).group(0)
+-- MAGIC subprocess.run([sys.executable, "-m", "pip", "install", "-q", streamlit_pin], check=True, capture_output=True)
+-- MAGIC
+-- MAGIC SAMPLE = {"status": "SUCCESS", "agent": "4_gold", "entity": "sales-csv", "routing": "rules", "prompt": "silver_sales_csv",
+-- MAGIC           "plan": ["1_data_source", "2_bronze", "3_silver", "4_gold"],
+-- MAGIC           "agents": [{"agent": a, "title": t, "rows_in": 10, "rows_out": 10, "outputs": ["table_x"], "note": "ok", "seconds": 1.5, "facts": {}}
+-- MAGIC                      for a, t in [("1_data_source", "Data Source Agent"), ("2_bronze", "Bronze Agent"), ("3_silver", "Silver Agent"), ("4_gold", "Gold Agent")]],
+-- MAGIC           "inventory": [{"folder": "sales-csv", "file_format": "csv", "delimiter": "|", "data_file_count": 4, "marker_file_count": 0, "total_size_bytes": 2405580, "total_size_mb": 2.29, "avg_file_size_mb": 0.57}],
+-- MAGIC           "layer_counts": {"bronze": 10, "silver": 10, "gold_summary": 2, "gold_by_dimension": 2},
+-- MAGIC           "bronze_preview": [{"order_id": 1}], "silver_dq": [{"column_name": "email", "null_count": 0, "null_pct": 0.0, "duplicate_rows": 0}],
+-- MAGIC           "gold_summary": [{"metric_column": "(all rows)", "row_count": 10}],
+-- MAGIC           "gold_by_dimension": [{"dimension": "date_of", "dimension_value": "2020-06-20", "row_count": 10}],
+-- MAGIC           "lineage": [{"layer": "bronze", "table": "bronze_x", "layer_property": "bronze", "source_property": "x", "expected_source": "x"}],
+-- MAGIC           "run_log": [{"agent": "1_data_source", "status": "SUCCESS"}]}
+-- MAGIC SENT = {}
+-- MAGIC fake = types.ModuleType("runner")
+-- MAGIC fake.TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}
+-- MAGIC fake.client = lambda: object()
+-- MAGIC fake.find_job_id = lambda w: 1
+-- MAGIC fake.start = lambda w, job_id, params: SENT.update(params) or 7
+-- MAGIC fake.poll = lambda w, run_id: {"life": "TERMINATED", "result": "SUCCESS", "message": "", "url": "https://example.com/run/7", "task_run_id": 8}
+-- MAGIC fake.read_output = lambda w, task_run_id: (SAMPLE, None)
+-- MAGIC sys.modules["runner"] = fake
+-- MAGIC
+-- MAGIC from streamlit.testing.v1 import AppTest
+-- MAGIC at = AppTest.from_file(f"{SRC}/app.py", default_timeout=90).run()
+-- MAGIC check("UI page loads without an exception", not at.exception, [e.value for e in at.exception])
+-- MAGIC check("UI form has 10 text fields, 3 selection boxes and the validation checkbox",
+-- MAGIC       (len(at.text_input), len(at.selectbox), len(at.checkbox)) == (10, 3, 1), (len(at.text_input), len(at.selectbox), len(at.checkbox)))
+-- MAGIC at.button[0].click().run()
+-- MAGIC check("UI pressing Run agents does not raise", not at.exception, [e.value for e in at.exception])
+-- MAGIC check("UI sends exactly the notebook widgets as parameters", set(SENT) == nb_widgets, f"{len(SENT)} sent")
+-- MAGIC check("UI sends app_mode=chain when validation is not ticked", SENT.get("app_mode") == "chain")
+-- MAGIC html_blocks = " ".join(m.value for m in at.markdown)
+-- MAGIC check("UI shows one agent card per executed agent (4)", html_blocks.count('class="agent-card') == 4, html_blocks.count('class="agent-card'))
+-- MAGIC check("UI shows the requested agent badge once", html_blocks.count('class="badge requested"') == 1)
+-- MAGIC check("UI shows the result tabs", len(at.tabs) >= 4, len(at.tabs))
+-- MAGIC del sys.modules["runner"]
+
+-- COMMAND ----------
+
+-- DBTITLE 1,5. Deploy task
+-- MAGIC %md
+-- MAGIC ## 5. Deploy the app
+-- MAGIC
+-- MAGIC **Task.** Make sure the app compute is running, deploy the source folder, and confirm the app is up.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Read the app state. Start the compute when it is `STOPPED`; wait while it is `STARTING`.
+-- MAGIC 2. Deploy the source folder and wait for the deployment to finish.
+-- MAGIC 3. Read the app back.
+-- MAGIC
+-- MAGIC **Expected result.** Deployment state `SUCCEEDED`, app state `RUNNING`, and an app URL.
+-- MAGIC
+-- MAGIC **Reference answer.** A deployment only works when the compute is `ACTIVE` and no other deployment is pending, so the cell checks the state first instead of deploying blindly. The deployment copies the files at that moment: after editing `app.py` or the CSS, run this cell again.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,5. Deploy
+-- MAGIC %python
+-- MAGIC def compute_state():
+-- MAGIC     return str(W.apps.get(APP).compute_status.state)
+-- MAGIC
+-- MAGIC if "STOPPED" in compute_state():
+-- MAGIC     W.apps.start(APP).result(timeout=timedelta(minutes=20))
+-- MAGIC t0 = time.time()
+-- MAGIC while "ACTIVE" not in compute_state() and time.time() - t0 < 900:
+-- MAGIC     print("compute:", compute_state())
+-- MAGIC     time.sleep(30)
+-- MAGIC check("DEPLOY app compute is ACTIVE", "ACTIVE" in compute_state(), compute_state())
+-- MAGIC
+-- MAGIC dep = W.apps.deploy(APP, app_deployment=AppDeployment(source_code_path=SRC)).result(timeout=timedelta(minutes=15))
+-- MAGIC app_now = W.apps.get(APP)
+-- MAGIC check("DEPLOY deployment finished successfully", str(dep.status.state).endswith("SUCCEEDED"), f"{dep.status.state} {dep.status.message}")
+-- MAGIC check("DEPLOY app is RUNNING", str(app_now.app_status.state).endswith("RUNNING"), app_now.app_status.state)
+-- MAGIC check("DEPLOY app has a URL", bool(app_now.url), app_now.url)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,6. Smoke test task
+-- MAGIC %md
+-- MAGIC ## 6. Smoke test: the same path the app uses
+-- MAGIC
+-- MAGIC **Task.** Start the job through the app's own `runner.py`, wait for it, and check the notebook's answer against known numbers.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Import `runner.py` from the app folder and build the parameters exactly as `app.py` does (defaults from `app.yaml`).
+-- MAGIC 2. Start the run, wait for it to finish, read the result.
+-- MAGIC 3. Check the plan, the layer counts and the Gold total.
+-- MAGIC
+-- MAGIC **Expected result.** Status `SUCCESS`, plan equal to agents 1 to the chosen agent, `bronze_sales_csv` = 10,510 rows (control total), Silver rows less than or equal to Bronze rows, and the Gold `(all rows)` count equal to the Silver count.
+-- MAGIC
+-- MAGIC **Reference answer.** The control total 10,510 is the row count of the `sales-csv` source files. The plan check proves the dependency rule end to end: the app asked for one agent and the job ran all agents before it. This cell starts a real run and takes a few minutes; set widget 7 to `no` to skip it.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,6. Smoke test
+-- MAGIC %python
+-- MAGIC import yaml
+-- MAGIC if dbutils.widgets.get("run_smoke_test") != "yes":
+-- MAGIC     print("skipped (widget 7 = no)")
+-- MAGIC else:
+-- MAGIC     env = {e["name"]: e.get("value") for e in yaml.safe_load(open(f"{SRC}/app.yaml"))["env"]}
+-- MAGIC     os.environ["JOB_NAME"] = JOB_NAME
+-- MAGIC     sys.path.insert(0, SRC)
+-- MAGIC     sys.modules.pop("runner", None)
+-- MAGIC     import runner
+-- MAGIC     agent, prompt = dbutils.widgets.get("smoke_agent"), dbutils.widgets.get("smoke_prompt")
+-- MAGIC     params = {"catalog_name": env["DEFAULT_CATALOG"], "schema_name": env["DEFAULT_SCHEMA"], "source_catalog": env["DEFAULT_SOURCE_CATALOG"],
+-- MAGIC               "source_schema": env["DEFAULT_SOURCE_SCHEMA"], "source_volume": env["DEFAULT_SOURCE_VOLUME"], "agent": agent, "prompt": prompt,
+-- MAGIC               "llm_endpoint": env["DEFAULT_LLM_ENDPOINT"], "use_llm": "yes", "warehouse_id": "", "dashboard_folder": "",
+-- MAGIC               "validate_folders": "products-csv,sales-csv", "reset_objects": "no", "app_mode": "chain"}
+-- MAGIC     w = runner.client()
+-- MAGIC     job_id = runner.find_job_id(w)
+-- MAGIC     check("SMOKE runner finds the job by name", job_id == JOB_ID, job_id)
+-- MAGIC     run_id = runner.start(w, job_id, params)
+-- MAGIC     t0 = time.time()
+-- MAGIC     while True:
+-- MAGIC         info = runner.poll(w, run_id)
+-- MAGIC         if info["life"] in runner.TERMINAL or time.time() - t0 > 1800:
+-- MAGIC             break
+-- MAGIC         time.sleep(10)
+-- MAGIC     payload, err = runner.read_output(w, info["task_run_id"])
+-- MAGIC     print(f"run {run_id}: {info['life']} / {info['result']} in {int(time.time() - t0)} s | {info['url']}")
+-- MAGIC     check("SMOKE job run succeeded and returned a result", payload is not None and payload.get("status") == "SUCCESS", err or (payload or {}).get("error", ""))
+-- MAGIC     if payload and payload.get("status") == "SUCCESS":
+-- MAGIC         ids = ["1_data_source", "2_bronze", "3_silver", "4_gold", "5_dashboard"]
+-- MAGIC         check("SMOKE plan = agents 1 to the requested agent", payload["plan"] == ids[: ids.index(agent) + 1], payload["plan"])
+-- MAGIC         check("SMOKE every planned agent ran, in order", [a["agent"] for a in payload["agents"]] == payload["plan"])
+-- MAGIC         counts = payload["layer_counts"]
+-- MAGIC         CONTROL = {"sales-csv": 10510, "products-csv": 12, "users-500k-csv": 500000, "events-500k-json": 500000}
+-- MAGIC         if payload["entity"] in CONTROL and "bronze" in counts:
+-- MAGIC             check(f"SMOKE bronze rows = control total {CONTROL[payload['entity']]}", counts["bronze"] == CONTROL[payload["entity"]], counts["bronze"])
+-- MAGIC         if "silver" in counts:
+-- MAGIC             check("SMOKE silver rows <= bronze rows", counts["silver"] <= counts["bronze"], f"{counts['silver']} <= {counts['bronze']}")
+-- MAGIC         if payload.get("gold_summary"):
+-- MAGIC             total = [r for r in payload["gold_summary"] if r["metric_column"] == "(all rows)"][0]["row_count"]
+-- MAGIC             check("SMOKE gold (all rows) = silver rows", total == counts["silver"], f"{total} vs {counts['silver']}")
+-- MAGIC         if payload.get("lineage"):
+-- MAGIC             check("SMOKE lineage: every table has the right layer and source", all(r["layer"] == r["layer_property"] and r["source_property"] == r["expected_source"] for r in payload["lineage"]))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,7. Summary task
+-- MAGIC %md
+-- MAGIC ## 7. Summary
+-- MAGIC
+-- MAGIC The last cell lists every PASS/FAIL line of this notebook, fails the notebook when one check failed, and shows the link to the app.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,7. Summary
+-- MAGIC %python
+-- MAGIC display(spark.createDataFrame(RESULTS, "check string, result string, detail string").orderBy("result", "check"))
+-- MAGIC failed = [r for r in RESULTS if r[1] == "FAIL"]
+-- MAGIC print(f"{len(RESULTS) - len(failed)} of {len(RESULTS)} checks PASSED")
+-- MAGIC url = W.apps.get(APP).url
+-- MAGIC displayHTML(f'<p>App: <a href="{url}" target="_blank">{APP}</a> &nbsp;|&nbsp; Job id: {JOB_ID}</p>')
+-- MAGIC assert not failed, f"{len(failed)} check(s) FAILED: {[r[0] for r in failed]}"

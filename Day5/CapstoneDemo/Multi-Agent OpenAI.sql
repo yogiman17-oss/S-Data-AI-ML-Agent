@@ -1,0 +1,1109 @@
+-- Databricks notebook source
+-- MAGIC %md
+-- MAGIC # Multi-Agent Medallion Pipeline (OpenAI-compatible LLM router)
+-- MAGIC
+-- MAGIC Five cooperating agents build a Bronze, Silver, Gold and Dashboard flow on the simulated e-commerce clickstream dataset. An LLM called through the OpenAI client routes your prompt to the right agent, and a deterministic orchestrator guarantees that every agent first runs all agents before it.
+-- MAGIC
+-- MAGIC | # | Agent | Prompt it expects | Reads | Writes |
+-- MAGIC | --- | --- | --- | --- | --- |
+-- MAGIC | 1 | Data Source | folder name (optional) | source volume | `agent_source_inventory` |
+-- MAGIC | 2 | Bronze | source folder / file name | source volume + inventory | `bronze_<folder>` |
+-- MAGIC | 3 | Silver | table name | `bronze_<folder>` | `silver_<folder>`, `silver_dq_report` |
+-- MAGIC | 4 | Gold | table name | `silver_<folder>` | `gold_<folder>_summary`, `gold_<folder>_by_dimension` |
+-- MAGIC | 5 | Dashboard | table name | `gold_<folder>_*` | AI/BI dashboard |
+-- MAGIC
+-- MAGIC Dependency rule: running Agent N executes Agents 1 to N-1 first for the same entity. Example: Gold runs Data Source, Bronze, Silver, then Gold.
+-- MAGIC
+-- MAGIC How to use: set the widgets at the top (agent and prompt), then run the cell under **Run the selected agent**. All catalog, schema and volume names come from widgets, every write replaces its target, so a second run gives the same row counts.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Setup: install OpenAI client
+-- MAGIC %md
+-- MAGIC ## 0. Setup
+-- MAGIC
+-- MAGIC The `openai` package is the client used to call the LLM serving endpoint. The next cell installs it and the cell after restarts Python.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Install openai
+-- MAGIC %python
+-- MAGIC import subprocess, sys
+-- MAGIC res = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "openai"], capture_output=True, text=True)
+-- MAGIC print("pip exit code:", res.returncode)
+-- MAGIC if res.returncode != 0:
+-- MAGIC     print(res.stderr[-1500:])
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Restart Python
+-- MAGIC %python
+-- MAGIC dbutils.library.restartPython()
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Widgets and configuration
+-- MAGIC %python
+-- MAGIC import re, os, json, time
+-- MAGIC from collections import Counter
+-- MAGIC from datetime import datetime
+-- MAGIC from functools import reduce
+-- MAGIC from pyspark.sql import functions as F, types as T
+-- MAGIC
+-- MAGIC # ---- Widgets: every catalog / schema / volume name comes from here ----
+-- MAGIC dbutils.widgets.text("catalog_name", "lakemeter_catalog", "1. Target catalog")
+-- MAGIC dbutils.widgets.text("schema_name", "multi_agent_medallion", "2. Target schema")
+-- MAGIC dbutils.widgets.text("source_catalog", "databricks_simulated_e_commerce_clickstream_data", "3. Source catalog")
+-- MAGIC dbutils.widgets.text("source_schema", "v01", "4. Source schema")
+-- MAGIC dbutils.widgets.text("source_volume", "raw", "5. Source volume")
+-- MAGIC dbutils.widgets.dropdown("agent", "4_gold", ["auto", "1_data_source", "2_bronze", "3_silver", "4_gold", "5_dashboard"], "6. Agent to run")
+-- MAGIC dbutils.widgets.text("prompt", "silver_sales_csv", "7. Prompt (folder, file or table name)")
+-- MAGIC dbutils.widgets.text("llm_endpoint", "databricks-gpt-5-4-mini", "8. LLM serving endpoint")
+-- MAGIC dbutils.widgets.dropdown("use_llm", "yes", ["yes", "no"], "9. Use LLM (router + notes)")
+-- MAGIC dbutils.widgets.text("warehouse_id", "", "10. SQL warehouse id (blank = auto)")
+-- MAGIC dbutils.widgets.text("dashboard_folder", "", "11. Dashboard folder (blank = home folder)")
+-- MAGIC dbutils.widgets.text("validate_folders", "products-csv,sales-csv", "12. Folders used by the validation section")
+-- MAGIC dbutils.widgets.dropdown("reset_objects", "no", ["no", "yes"], "13. Drop this notebook's tables first")
+-- MAGIC dbutils.widgets.dropdown("app_mode", "off", ["off", "chain", "chain+validation"], "14. App mode (set by the Databricks App)")
+-- MAGIC
+-- MAGIC CATALOG = dbutils.widgets.get("catalog_name").strip()
+-- MAGIC SCHEMA = dbutils.widgets.get("schema_name").strip()
+-- MAGIC SRC_CATALOG = dbutils.widgets.get("source_catalog").strip()
+-- MAGIC SRC_SCHEMA = dbutils.widgets.get("source_schema").strip()
+-- MAGIC SRC_VOLUME = dbutils.widgets.get("source_volume").strip()
+-- MAGIC LLM_ENDPOINT = dbutils.widgets.get("llm_endpoint").strip()
+-- MAGIC USE_LLM = dbutils.widgets.get("use_llm") == "yes"
+-- MAGIC VOL = f"/Volumes/{SRC_CATALOG}/{SRC_SCHEMA}/{SRC_VOLUME}"
+-- MAGIC
+-- MAGIC # ---- Create / reset this notebook's own objects ----
+-- MAGIC spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.`{SCHEMA}`")
+-- MAGIC MANAGED_PREFIXES = ("bronze_", "silver_", "gold_", "agent_")
+-- MAGIC if dbutils.widgets.get("reset_objects") == "yes":
+-- MAGIC     for r in spark.sql(f"SHOW TABLES IN `{CATALOG}`.`{SCHEMA}`").collect():
+-- MAGIC         if r.tableName.startswith(MANAGED_PREFIXES) or r.tableName == "silver_dq_report":
+-- MAGIC             spark.sql(f"DROP TABLE IF EXISTS `{CATALOG}`.`{SCHEMA}`.`{r.tableName}`")
+-- MAGIC             print("dropped", r.tableName)
+-- MAGIC
+-- MAGIC print(f"Source volume : {VOL}")
+-- MAGIC print(f"Target schema : {CATALOG}.{SCHEMA}")
+-- MAGIC print(f"LLM endpoint  : {LLM_ENDPOINT} (use_llm={USE_LLM})")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Framework: shared helpers
+-- MAGIC %md
+-- MAGIC ## 1. Shared framework
+-- MAGIC
+-- MAGIC Helpers used by every agent: naming rules, a layer guard, the run log, entity resolution (turns a prompt such as `silver_sales_csv` or `sales csv` into the source folder `sales-csv`) and the LLM client.
+-- MAGIC
+-- MAGIC * Medallion naming: `bronze_<folder>` then `silver_<folder>` then `gold_<folder>_*`.
+-- MAGIC * Layer guard: every table carries the property `medallion.layer`. An agent refuses to read a table that is not in the layer directly before it.
+-- MAGIC * Run log `agent_run_log`: one row per agent and entity, written with MERGE so a re-run replaces it.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Framework code
+-- MAGIC %python
+-- MAGIC from databricks.sdk import WorkspaceClient
+-- MAGIC from openai import OpenAI
+-- MAGIC
+-- MAGIC W = WorkspaceClient()
+-- MAGIC ME = W.current_user.me().user_name
+-- MAGIC AGENT_IDS = ["1_data_source", "2_bronze", "3_silver", "4_gold", "5_dashboard"]
+-- MAGIC AUDIT_COLS = ("_source_file", "_ingested_at")
+-- MAGIC INV, DQ, LOG = "agent_source_inventory", "silver_dq_report", "agent_run_log"
+-- MAGIC
+-- MAGIC def slug(s):
+-- MAGIC     return re.sub(r"[^a-z0-9]+", "_", str(s).lower()).strip("_")
+-- MAGIC
+-- MAGIC def q(table):                      # fully qualified, back-quoted table name
+-- MAGIC     return f"`{CATALOG}`.`{SCHEMA}`.`{table}`"
+-- MAGIC
+-- MAGIC def tname(layer, entity, suffix=""):
+-- MAGIC     return f"{layer}_{slug(entity)}{suffix}"
+-- MAGIC
+-- MAGIC def table_exists(table):
+-- MAGIC     return spark.catalog.tableExists(f"{CATALOG}.{SCHEMA}.{table}")
+-- MAGIC
+-- MAGIC def table_layer(table):
+-- MAGIC     if not table_exists(table):
+-- MAGIC         return None
+-- MAGIC     props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {q(table)}").collect()}
+-- MAGIC     return props.get("medallion.layer")
+-- MAGIC
+-- MAGIC def tag_table(table, layer, source, agent):
+-- MAGIC     spark.sql(f"ALTER TABLE {q(table)} SET TBLPROPERTIES ('medallion.layer'='{layer}', "
+-- MAGIC               f"'medallion.source'='{source}', 'medallion.agent'='{agent}')")
+-- MAGIC
+-- MAGIC def require_layer(table, layer, agent_id, previous_agent):
+-- MAGIC     """Medallion guard: an agent may only read a table of the layer directly before it."""
+-- MAGIC     found = table_layer(table)
+-- MAGIC     if found != layer:
+-- MAGIC         raise RuntimeError(f"[{agent_id}] input table '{table}' must be a {layer} table (found layer={found}). "
+-- MAGIC                            f"Run {previous_agent} first.")
+-- MAGIC
+-- MAGIC def list_folders():
+-- MAGIC     return sorted(e.name.rstrip("/") for e in dbutils.fs.ls(VOL) if e.name.endswith("/"))
+-- MAGIC
+-- MAGIC STOP = {"bronze", "silver", "gold", "summary", "by", "dimension", "table", "agent", "dashboard", "run", "the", "for",
+-- MAGIC         "a", "an", "please", "ingest", "file", "files", "folder", "of", "from", "and", "to", "layer", "build", "create"}
+-- MAGIC
+-- MAGIC def resolve_entity(text, folders=None):
+-- MAGIC     """Map free text / a table name to exactly one source folder, or raise with the candidates."""
+-- MAGIC     folders = folders or list_folders()
+-- MAGIC     ptoks = set(re.findall(r"[a-z0-9]+", str(text).lower())) - STOP
+-- MAGIC     scored = []
+-- MAGIC     for fo in folders:
+-- MAGIC         ftoks = set(slug(fo).split("_"))
+-- MAGIC         inter = len(ptoks & ftoks)
+-- MAGIC         if inter:
+-- MAGIC             scored.append((int(ftoks <= ptoks) * 2 + inter / len(ftoks), fo))
+-- MAGIC     if not scored:
+-- MAGIC         raise ValueError(f"Cannot map '{text}' to a source folder. Available: {folders}")
+-- MAGIC     scored.sort(reverse=True)
+-- MAGIC     if len(scored) > 1 and scored[0][0] == scored[1][0]:
+-- MAGIC         raise ValueError(f"'{text}' is ambiguous: {[f for s, f in scored if s == scored[0][0]]}")
+-- MAGIC     return scored[0][1]
+-- MAGIC
+-- MAGIC def layer_hint(text):
+-- MAGIC     t = str(text).lower()
+-- MAGIC     for layer in ("bronze", "silver", "gold"):
+-- MAGIC         if re.search(rf"\b{layer}_", t):
+-- MAGIC             return layer
+-- MAGIC     return None
+-- MAGIC
+-- MAGIC def log_run(agent, entity, status, rows_in, rows_out, outputs, message, started):
+-- MAGIC     schema = ("agent string, entity string, status string, rows_in long, rows_out long, "
+-- MAGIC               "output_tables string, message string, started_at timestamp, finished_at timestamp")
+-- MAGIC     row = [(agent, entity or "*", status, rows_in, rows_out, ",".join(outputs), str(message)[:500], started, datetime.utcnow())]
+-- MAGIC     spark.createDataFrame(row, schema).createOrReplaceTempView("_agent_log_update")
+-- MAGIC     spark.sql(f"CREATE TABLE IF NOT EXISTS {q(LOG)} ({schema})")
+-- MAGIC     spark.sql(f"MERGE INTO {q(LOG)} t USING _agent_log_update s ON t.agent = s.agent AND t.entity = s.entity "
+-- MAGIC               f"WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *")
+-- MAGIC
+-- MAGIC def llm_chat(messages, tools=None, tool_name=None):
+-- MAGIC     """OpenAI-compatible call to a Databricks serving endpoint. Returns the response or None on any failure."""
+-- MAGIC     if not USE_LLM:
+-- MAGIC         return None
+-- MAGIC     try:
+-- MAGIC         token = W.config.authenticate()["Authorization"].split(" ", 1)[1]
+-- MAGIC         client = OpenAI(api_key=token, base_url=f"{W.config.host.rstrip('/')}/serving-endpoints")
+-- MAGIC         kw = {}
+-- MAGIC         if tools:
+-- MAGIC             kw = {"tools": tools, "tool_choice": {"type": "function", "function": {"name": tool_name}}}
+-- MAGIC         return client.chat.completions.create(model=LLM_ENDPOINT, messages=messages, **kw)
+-- MAGIC     except Exception as e:
+-- MAGIC         print(f"   (LLM unavailable, using rule-based fallback: {str(e)[:120]})")
+-- MAGIC         return None
+-- MAGIC
+-- MAGIC def llm_note(agent_title, facts):
+-- MAGIC     r = llm_chat([{"role": "system", "content": f"You are the {agent_title} in a medallion pipeline. In at most two short sentences, "
+-- MAGIC                    "tell a data engineer what happened. Use only the facts given and do not invent numbers."},
+-- MAGIC                   {"role": "user", "content": json.dumps(facts, default=str)}])
+-- MAGIC     return r.choices[0].message.content.strip() if r else ""
+-- MAGIC
+-- MAGIC print("framework ready; folders in source:", len(list_folders()))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 1 task
+-- MAGIC %md
+-- MAGIC ## 2. Agent 1: Data Source
+-- MAGIC
+-- MAGIC **Task.** Profile every folder of the source volume so that later agents know what to read.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. List each folder and separate data files from marker files (`_SUCCESS`, `_committed_*`, `_started_*`).
+-- MAGIC 2. Detect the file format and, for CSV, the delimiter.
+-- MAGIC 3. Record number of files and total size per folder and save the result as `agent_source_inventory` (overwrite).
+-- MAGIC
+-- MAGIC **Expected result.** 11 rows, one per folder. `sales-csv` is `csv` with delimiter `|`, `users-500k-csv` is `csv` with a tab, `products-csv` is `csv` with a comma, `events-500k-json` is `json` with 1 data file of about 148 MB.
+-- MAGIC
+-- MAGIC **Reference answer.** The format comes from the dominant extension of the data files and the delimiter from the header line (the candidate character that occurs most). Marker files start with `_` and are counted separately; otherwise file counts are inflated (for example `events-historical` has 19 entries but only 8 data files). The PASS/FAIL check is in section 6.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 1 code
+-- MAGIC %python
+-- MAGIC class DataSourceAgent:
+-- MAGIC     id, title = "1_data_source", "Data Source Agent"
+-- MAGIC     FMT = {".csv": "csv", ".json": "json", ".parquet": "parquet"}
+-- MAGIC
+-- MAGIC     @staticmethod
+-- MAGIC     def _header(path):
+-- MAGIC         lines = dbutils.fs.head(path, 4096).split("\n")
+-- MAGIC         if lines and lines[0].startswith("[Truncated"):
+-- MAGIC             lines = lines[1:]
+-- MAGIC         return lines[0] if lines else ""
+-- MAGIC
+-- MAGIC     def _delimiter(self, path):
+-- MAGIC         header = self._header(path)
+-- MAGIC         counts = {d: header.count(d) for d in ["|", "\t", ",", ";"]}
+-- MAGIC         best = max(counts, key=counts.get)
+-- MAGIC         return best if counts[best] else ","
+-- MAGIC
+-- MAGIC     def run(self, entity=None):
+-- MAGIC         schema = ("folder string, table_slug string, file_format string, extension string, delimiter string, "
+-- MAGIC                   "read_options string, data_file_count int, marker_file_count int, total_size_bytes long, "
+-- MAGIC                   "total_size_mb double, avg_file_size_mb double, largest_file string, sample_columns string, scanned_at timestamp")
+-- MAGIC         rows = []
+-- MAGIC         for folder in list_folders():
+-- MAGIC             files = [f for f in dbutils.fs.ls(f"{VOL}/{folder}") if not f.name.endswith("/")]
+-- MAGIC             data = [f for f in files if not f.name.startswith("_")]
+-- MAGIC             ext = Counter(os.path.splitext(f.name)[1].lower() for f in data).most_common(1)[0][0] if data else ""
+-- MAGIC             fmt = self.FMT.get(ext, "unknown")
+-- MAGIC             delim, opts, cols = None, {}, None
+-- MAGIC             if fmt == "csv":
+-- MAGIC                 delim = self._delimiter(data[0].path)
+-- MAGIC                 opts = {"header": "true", "sep": delim, "inferSchema": "true"}
+-- MAGIC                 cols = ",".join(self._header(data[0].path).split(delim))
+-- MAGIC             elif fmt == "parquet":
+-- MAGIC                 cols = ",".join(spark.read.parquet(data[0].path).columns)
+-- MAGIC             size = sum(f.size for f in data)
+-- MAGIC             biggest = max(data, key=lambda f: f.size).name if data else None
+-- MAGIC             rows.append((folder, slug(folder), fmt, ext, delim, json.dumps(opts), len(data), len(files) - len(data), size,
+-- MAGIC                          round(size / 1048576, 3), round(size / len(data) / 1048576, 3) if data else 0.0,
+-- MAGIC                          biggest, cols, datetime.utcnow()))
+-- MAGIC         (spark.createDataFrame(rows, schema).write.mode("overwrite").option("overwriteSchema", "true")
+-- MAGIC             .saveAsTable(q(INV)))
+-- MAGIC         tag_table(INV, "source", VOL, self.id)
+-- MAGIC         inv = spark.table(q(INV))
+-- MAGIC         shown = inv.filter(F.col("folder") == entity) if entity else inv
+-- MAGIC         display(shown.select("folder", "file_format", "delimiter", "data_file_count", "marker_file_count",
+-- MAGIC                              "total_size_bytes", "total_size_mb", "avg_file_size_mb").orderBy("folder"))
+-- MAGIC         formats = dict(Counter(r[2] for r in rows))
+-- MAGIC         facts = {"folders": len(rows), "formats": formats, "data_files": sum(r[6] for r in rows),
+-- MAGIC                  "total_mb": round(sum(r[9] for r in rows), 1)}
+-- MAGIC         return {"rows_in": facts["data_files"], "rows_out": len(rows), "outputs": [INV], "facts": facts}
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 2 task
+-- MAGIC %md
+-- MAGIC ## 3. Agent 2: Bronze (ingestion)
+-- MAGIC
+-- MAGIC **Task.** Ingest the raw files of the folder named in the prompt into a Delta table, unchanged.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Fetch the folder's format, delimiter and file pattern from `agent_source_inventory` (the output of Agent 1).
+-- MAGIC 2. Read only the data files with the matching reader. Do not clean or change the data.
+-- MAGIC 3. Add the audit columns `_source_file` and `_ingested_at` and write `bronze_<folder>` with overwrite.
+-- MAGIC
+-- MAGIC **Expected result.** Row counts equal the source: `bronze_products_csv` 12, `bronze_sales_csv` 10,510, `bronze_users_500k_csv` 500,000, `bronze_events_500k_json` 500,000.
+-- MAGIC
+-- MAGIC **Reference answer.** The Bronze count must equal a count taken from the files with a different method (SQL `read_files`). Raw data is kept as is, including empty strings and duplicates, so that Silver can measure the quality problems. `overwrite` makes the agent repeatable.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 2 code
+-- MAGIC %python
+-- MAGIC class BronzeAgent:
+-- MAGIC     id, title = "2_bronze", "Bronze Agent"
+-- MAGIC
+-- MAGIC     def run(self, entity):
+-- MAGIC         if not table_exists(INV):
+-- MAGIC             raise RuntimeError(f"[{self.id}] {INV} is missing. Run 1_data_source first.")
+-- MAGIC         rows = spark.table(q(INV)).filter(F.col("folder") == entity).collect()
+-- MAGIC         if not rows:
+-- MAGIC             raise RuntimeError(f"[{self.id}] folder '{entity}' is not in {INV}.")
+-- MAGIC         r = rows[0]
+-- MAGIC         path = f"{VOL}/{entity}/*{r.extension}"
+-- MAGIC         if r.file_format == "csv":
+-- MAGIC             df = spark.read.options(**json.loads(r.read_options)).csv(path)
+-- MAGIC         elif r.file_format == "json":
+-- MAGIC             df = spark.read.json(path)
+-- MAGIC         elif r.file_format == "parquet":
+-- MAGIC             df = spark.read.parquet(path)
+-- MAGIC         else:
+-- MAGIC             raise RuntimeError(f"[{self.id}] unsupported format '{r.file_format}' in folder '{entity}'.")
+-- MAGIC         df = (df.withColumn("_source_file", F.col("_metadata.file_path"))
+-- MAGIC                 .withColumn("_ingested_at", F.current_timestamp()))
+-- MAGIC         target = tname("bronze", entity)
+-- MAGIC         df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(q(target))
+-- MAGIC         tag_table(target, "bronze", entity, self.id)
+-- MAGIC         out = spark.table(q(target))
+-- MAGIC         n = out.count()
+-- MAGIC         display(out.limit(5))
+-- MAGIC         facts = {"table": target, "rows": n, "columns": len(out.columns), "format": r.file_format,
+-- MAGIC                  "source_files": r.data_file_count}
+-- MAGIC         return {"rows_in": n, "rows_out": n, "outputs": [target], "facts": facts}
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 3 task
+-- MAGIC %md
+-- MAGIC ## 4. Agent 3: Silver (nulls, duplicates, standardisation)
+-- MAGIC
+-- MAGIC **Task.** Take a Bronze table name (or just the folder name) as the prompt, find the null and duplicate problems, and write a clean Silver table.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Read `bronze_<folder>` and refuse any table that is not in the Bronze layer.
+-- MAGIC 2. Measure per column: nulls, blank strings, null percentage; and measure fully duplicated rows. Save this in `silver_dq_report`.
+-- MAGIC 3. Clean: flatten one level of struct columns, trim strings, turn blank strings into NULL, drop exact duplicate rows and rows where every column is NULL.
+-- MAGIC 4. Write `silver_<folder>` with overwrite.
+-- MAGIC
+-- MAGIC **Expected result.** Silver has no duplicate rows, Silver rows are less than or equal to Bronze rows, and `silver_dq_report` has one row per Bronze column. For `users-500k-csv` the `email` column shows a large null percentage because empty strings become NULL.
+-- MAGIC
+-- MAGIC **Reference answer.** The duplicate count is `rows - count(DISTINCT all columns)` on Bronze. The Silver row count must equal an independent SQL `SELECT count(*) FROM (SELECT DISTINCT ...)` over the trimmed Bronze data. Nulls are reported and kept, not dropped, because a null in one column does not make the whole row invalid.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 3 code
+-- MAGIC %python
+-- MAGIC class SilverAgent:
+-- MAGIC     id, title = "3_silver", "Silver Agent"
+-- MAGIC
+-- MAGIC     @staticmethod
+-- MAGIC     def _flatten(df):
+-- MAGIC         cols = []
+-- MAGIC         for f in df.schema.fields:
+-- MAGIC             if isinstance(f.dataType, T.StructType):
+-- MAGIC                 cols += [F.col(f"`{f.name}`.`{sf.name}`").alias(f"{f.name}_{sf.name}") for sf in f.dataType.fields]
+-- MAGIC             else:
+-- MAGIC                 cols.append(F.col(f"`{f.name}`"))
+-- MAGIC         return df.select(*cols)
+-- MAGIC
+-- MAGIC     def run(self, entity):
+-- MAGIC         src, target = tname("bronze", entity), tname("silver", entity)
+-- MAGIC         require_layer(src, "bronze", self.id, "2_bronze")
+-- MAGIC         bdf = spark.table(q(src))
+-- MAGIC         data_cols = [c for c in bdf.columns if c not in AUDIT_COLS]
+-- MAGIC         ftype = {f.name: f.dataType for f in bdf.schema.fields}
+-- MAGIC
+-- MAGIC         # --- 1. profile nulls, blanks and duplicates on the Bronze data ---
+-- MAGIC         aggs = [F.count(F.lit(1)).alias("total")]
+-- MAGIC         for i, c in enumerate(data_cols):
+-- MAGIC             aggs.append(F.sum(F.col(f"`{c}`").isNull().cast("long")).alias(f"n{i}"))
+-- MAGIC             if isinstance(ftype[c], T.StringType):
+-- MAGIC                 aggs.append(F.sum((F.trim(F.col(f"`{c}`")) == "").cast("long")).alias(f"b{i}"))
+-- MAGIC         p = bdf.agg(*aggs).first().asDict()
+-- MAGIC         total = p["total"]
+-- MAGIC         distinct_rows = bdf.select(*[F.col(f"`{c}`") for c in data_cols]).distinct().count()
+-- MAGIC         dup_rows = total - distinct_rows
+-- MAGIC         now = datetime.utcnow()
+-- MAGIC         report = []
+-- MAGIC         for i, c in enumerate(data_cols):
+-- MAGIC             nulls, blanks = p[f"n{i}"] or 0, p.get(f"b{i}") or 0
+-- MAGIC             report.append((src, c, ftype[c].simpleString()[:60], total, nulls, blanks,
+-- MAGIC                            round(100.0 * (nulls + blanks) / total, 2) if total else 0.0, dup_rows, now))
+-- MAGIC         rep_schema = ("source_table string, column_name string, data_type string, total_rows long, null_count long, "
+-- MAGIC                       "blank_count long, null_pct double, duplicate_rows long, profiled_at timestamp")
+-- MAGIC         rep = spark.createDataFrame(report, rep_schema)
+-- MAGIC         if table_exists(DQ):
+-- MAGIC             rep.write.mode("overwrite").option("replaceWhere", f"source_table = '{src}'").saveAsTable(q(DQ))
+-- MAGIC         else:
+-- MAGIC             rep.write.mode("overwrite").saveAsTable(q(DQ))
+-- MAGIC         tag_table(DQ, "silver", "bronze_*", self.id)
+-- MAGIC
+-- MAGIC         # --- 2. clean and write Silver ---
+-- MAGIC         sdf = self._flatten(bdf.select(*[F.col(f"`{c}`") for c in data_cols], *[F.col(a) for a in AUDIT_COLS]))
+-- MAGIC         cleaned = []
+-- MAGIC         for f in sdf.schema.fields:
+-- MAGIC             c = F.col(f"`{f.name}`")
+-- MAGIC             if isinstance(f.dataType, T.StringType) and f.name not in AUDIT_COLS:
+-- MAGIC                 cleaned.append(F.when(F.trim(c) == "", F.lit(None)).otherwise(F.trim(c)).alias(f.name))
+-- MAGIC             else:
+-- MAGIC                 cleaned.append(c)
+-- MAGIC         sdf = sdf.select(*cleaned)
+-- MAGIC         biz = [f.name for f in sdf.schema.fields if f.name not in AUDIT_COLS]
+-- MAGIC         sdf = sdf.dropDuplicates(biz)
+-- MAGIC         sdf = sdf.filter(reduce(lambda a, b: a | b, [F.col(f"`{c}`").isNotNull() for c in biz]))
+-- MAGIC         sdf = sdf.withColumn("_silver_processed_at", F.current_timestamp())
+-- MAGIC         sdf.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(q(target))
+-- MAGIC         tag_table(target, "silver", src, self.id)
+-- MAGIC         n = spark.table(q(target)).count()
+-- MAGIC
+-- MAGIC         display(spark.table(q(DQ)).filter(F.col("source_table") == src).orderBy(F.desc("null_pct"), "column_name"))
+-- MAGIC         worst = sorted(report, key=lambda r: -r[6])[:3]
+-- MAGIC         facts = {"bronze_table": src, "silver_table": target, "bronze_rows": total, "duplicate_rows": dup_rows,
+-- MAGIC                  "silver_rows": n, "worst_null_columns": [(r[1], r[6]) for r in worst]}
+-- MAGIC         return {"rows_in": total, "rows_out": n, "outputs": [target, DQ], "facts": facts}
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 4 task
+-- MAGIC %md
+-- MAGIC ## 5. Agent 4: Gold (aggregates)
+-- MAGIC
+-- MAGIC **Task.** Take a Silver table name (or the folder name) as the prompt and produce business aggregates: count, sum and average.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Read `silver_<folder>` and refuse any table that is not in the Silver layer.
+-- MAGIC 2. Pick the numeric measures (numeric columns that are not ids, timestamps or audit columns) and the dimensions (low-cardinality text columns, or the day / month of the event timestamp).
+-- MAGIC 3. Write `gold_<folder>_summary`: row count, non-null count, sum, avg, min, max per measure.
+-- MAGIC 4. Write `gold_<folder>_by_dimension`: row count plus sum and avg of the first two measures for every dimension value.
+-- MAGIC
+-- MAGIC **Expected result.** For `sales-csv` the summary has the `(all rows)` row plus one row per measure (`total_item_quantity`, `purchase_revenue_in_usd`, `unique_items`) and the row counts of every dimension add up to the Silver row count.
+-- MAGIC
+-- MAGIC **Reference answer.** `SUM(purchase_revenue_in_usd)` and `AVG(...)` recomputed with SQL on Silver must equal the Gold values, and for each dimension `SUM(row_count)` equals the Silver row count, because every Silver row falls into exactly one group (NULL is its own group `(null)`).
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 4 code
+-- MAGIC %python
+-- MAGIC class GoldAgent:
+-- MAGIC     id, title = "4_gold", "Gold Agent"
+-- MAGIC     NUM = (T.ByteType, T.ShortType, T.IntegerType, T.LongType, T.FloatType, T.DoubleType, T.DecimalType)
+-- MAGIC     SKIP = re.compile(r"(timestamp|_ts$|_id$|^id$|offset|partition|^_)")
+-- MAGIC     MAX_VALUES = 60
+-- MAGIC
+-- MAGIC     def _dimensions(self, sdf, n):
+-- MAGIC         fields = sdf.schema.fields
+-- MAGIC         dims = []
+-- MAGIC         strs = [f.name for f in fields if isinstance(f.dataType, T.StringType) and not f.name.startswith("_")]
+-- MAGIC         if strs:
+-- MAGIC             row = sdf.agg(*[F.approx_count_distinct(F.col(f"`{c}`")).alias(f"d{i}") for i, c in enumerate(strs)]).first().asDict()
+-- MAGIC             card = {c: row[f"d{i}"] for i, c in enumerate(strs)}
+-- MAGIC             ok = [c for c in strs if 2 <= card[c] <= 50 and card[c] < 0.5 * n]
+-- MAGIC             dims += [(c, F.col(f"`{c}`")) for c in sorted(ok, key=lambda c: card[c])[:2]]
+-- MAGIC         ts = [f.name for f in fields if isinstance(f.dataType, T.LongType) and "timestamp" in f.name]
+-- MAGIC         ts.sort(key=lambda c: bool(re.search("previous|first_touch", c)))
+-- MAGIC         if ts:
+-- MAGIC             c = ts[0]
+-- MAGIC             lo = sdf.agg(F.min(F.col(f"`{c}`"))).first()[0]
+-- MAGIC             if lo and lo > 10**14:                     # epoch microseconds
+-- MAGIC                 for fmt, label in (("yyyy-MM-dd", "date"), ("yyyy-MM", "month")):
+-- MAGIC                     e = F.expr(f"date_format(timestamp_micros(`{c}`), '{fmt}')")
+-- MAGIC                     if sdf.select(e).distinct().count() <= self.MAX_VALUES:
+-- MAGIC                         dims.append((f"{label}_of_{c}", e))
+-- MAGIC                         break
+-- MAGIC         return dims
+-- MAGIC
+-- MAGIC     def run(self, entity):
+-- MAGIC         src = tname("silver", entity)
+-- MAGIC         require_layer(src, "silver", self.id, "3_silver")
+-- MAGIC         sdf = spark.table(q(src))
+-- MAGIC         n = sdf.count()
+-- MAGIC         measures = [f.name for f in sdf.schema.fields if isinstance(f.dataType, self.NUM) and not self.SKIP.search(f.name)]
+-- MAGIC
+-- MAGIC         # --- summary: count / sum / avg / min / max per measure ---
+-- MAGIC         a = []
+-- MAGIC         for i, m in enumerate(measures):
+-- MAGIC             c = F.col(f"`{m}`")
+-- MAGIC             a += [F.count(c).alias(f"nn{i}"), F.sum(c).cast("double").alias(f"s{i}"), F.avg(c).cast("double").alias(f"a{i}"),
+-- MAGIC                   F.min(c).cast("double").alias(f"lo{i}"), F.max(c).cast("double").alias(f"hi{i}")]
+-- MAGIC         r = sdf.agg(*a).first().asDict() if a else {}
+-- MAGIC         rows = [("(all rows)", n, n, None, None, None, None)]
+-- MAGIC         rows += [(m, n, r[f"nn{i}"], r[f"s{i}"], r[f"a{i}"], r[f"lo{i}"], r[f"hi{i}"]) for i, m in enumerate(measures)]
+-- MAGIC         sum_schema = ("metric_column string, row_count long, non_null_count long, sum_value double, avg_value double, "
+-- MAGIC                       "min_value double, max_value double")
+-- MAGIC         t_sum = tname("gold", entity, "_summary")
+-- MAGIC         spark.createDataFrame(rows, sum_schema).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(q(t_sum))
+-- MAGIC
+-- MAGIC         # --- by dimension ---
+-- MAGIC         mcols = measures[:2]
+-- MAGIC         out_cols = ["dimension", "dimension_value", "row_count"] + [f"{p}_{m}" for m in mcols for p in ("sum", "avg")]
+-- MAGIC         parts, dims = [], self._dimensions(sdf, n)
+-- MAGIC         for name, e in dims:
+-- MAGIC             ag = [F.count(F.lit(1)).alias("row_count")]
+-- MAGIC             for m in mcols:
+-- MAGIC                 ag += [F.sum(F.col(f"`{m}`")).cast("double").alias(f"sum_{m}"), F.avg(F.col(f"`{m}`")).cast("double").alias(f"avg_{m}")]
+-- MAGIC             g = (sdf.groupBy(F.coalesce(e.cast("string"), F.lit("(null)")).alias("dimension_value")).agg(*ag)
+-- MAGIC                     .withColumn("dimension", F.lit(name)))
+-- MAGIC             parts.append(g.select(*out_cols))
+-- MAGIC         if parts:
+-- MAGIC             by_dim = reduce(lambda x, y: x.unionByName(y), parts)
+-- MAGIC         else:
+-- MAGIC             by_dim = spark.createDataFrame([], "dimension string, dimension_value string, row_count long")
+-- MAGIC         t_dim = tname("gold", entity, "_by_dimension")
+-- MAGIC         by_dim.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(q(t_dim))
+-- MAGIC         for t in (t_sum, t_dim):
+-- MAGIC             tag_table(t, "gold", src, self.id)
+-- MAGIC
+-- MAGIC         display(spark.table(q(t_sum)))
+-- MAGIC         display(spark.table(q(t_dim)).orderBy("dimension", F.desc("row_count")).limit(25))
+-- MAGIC         facts = {"silver_table": src, "silver_rows": n, "measures": measures, "dimensions": [d for d, _ in dims],
+-- MAGIC                  "summary_table": t_sum, "dimension_table": t_dim}
+-- MAGIC         return {"rows_in": n, "rows_out": spark.table(q(t_dim)).count(), "outputs": [t_sum, t_dim], "facts": facts}
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 5 task
+-- MAGIC %md
+-- MAGIC ## 6. Agent 5: Dashboard
+-- MAGIC
+-- MAGIC **Task.** Take a table name (or the folder name) as the prompt, fetch its Gold tables and build an AI/BI dashboard from them.
+-- MAGIC
+-- MAGIC **To Do**
+-- MAGIC 1. Read `gold_<folder>_summary` and `gold_<folder>_by_dimension` and refuse tables that are not in the Gold layer.
+-- MAGIC 2. Generate the dashboard definition: title, counters (total rows, sum and average of the first two measures), a measure table and one bar chart per dimension.
+-- MAGIC 3. Create the dashboard in the dashboard folder, or update it if it already exists (one dashboard per folder name), then publish it.
+-- MAGIC 4. Run every dashboard dataset query once and fail if one returns no rows.
+-- MAGIC
+-- MAGIC **Expected result.** One dashboard named `Multi-Agent Medallion - <folder>` whose datasets all return rows; running the agent again updates the same dashboard instead of creating a second one.
+-- MAGIC
+-- MAGIC **Reference answer.** Dashboards read only Gold tables, never Silver or Bronze, so the numbers on the dashboard are the Gold numbers. Looking up the dashboard by path and then updating it gives repeatable behaviour. The datasets are SQL datasets because the Gold tables are already aggregated (one row per measure or dimension value), so there is no row-level data for a metric view to aggregate.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Agent 5 code
+-- MAGIC %python
+-- MAGIC from databricks.sdk.service.dashboards import Dashboard
+-- MAGIC
+-- MAGIC class DashboardAgent:
+-- MAGIC     id, title = "5_dashboard", "Dashboard Agent"
+-- MAGIC
+-- MAGIC     def _warehouse(self):
+-- MAGIC         wid = dbutils.widgets.get("warehouse_id").strip()
+-- MAGIC         if wid:
+-- MAGIC             return wid
+-- MAGIC         whs = list(W.warehouses.list())
+-- MAGIC         if not whs:
+-- MAGIC             raise RuntimeError(f"[{self.id}] no SQL warehouse found; set the warehouse_id widget.")
+-- MAGIC         whs.sort(key=lambda w: (not str(w.state).endswith("RUNNING"), not bool(w.enable_serverless_compute)))
+-- MAGIC         return whs[0].id
+-- MAGIC
+-- MAGIC     @staticmethod
+-- MAGIC     def _pos(x, y, w, h):
+-- MAGIC         return {"x": x, "y": y, "width": w, "height": h}
+-- MAGIC
+-- MAGIC     def _text(self, name, lines, x, y, w, h):
+-- MAGIC         return {"widget": {"name": name, "multilineTextboxSpec": {"lines": [l + "\n" for l in lines]}},
+-- MAGIC                 "position": self._pos(x, y, w, h)}
+-- MAGIC
+-- MAGIC     def _counter(self, name, ds, expr, title, x, y):
+-- MAGIC         return {"widget": {"name": name,
+-- MAGIC                 "queries": [{"name": "main", "query": {"datasetName": ds, "fields": [{"name": "v", "expression": expr}], "disaggregated": False}}],
+-- MAGIC                 "spec": {"version": 2, "widgetType": "counter", "frame": {"title": title, "showTitle": True},
+-- MAGIC                          "encodings": {"value": {"fieldName": "v", "displayName": title}}, "data": {"queryName": "main"}}},
+-- MAGIC                 "position": self._pos(x, y, 3, 3)}
+-- MAGIC
+-- MAGIC     def _bar(self, name, ds, yexpr, title, x, y, w, natural):
+-- MAGIC         sort = {"by": "natural-order"} if natural else {"by": "measure-reversed", "measure": {"fieldName": "value"}}
+-- MAGIC         return {"widget": {"name": name,
+-- MAGIC                 "queries": [{"name": "main", "query": {"datasetName": ds, "disaggregated": False, "fields": [
+-- MAGIC                     {"name": "category", "expression": "`dimension_value`"}, {"name": "value", "expression": yexpr}]}}],
+-- MAGIC                 "spec": {"version": 3, "widgetType": "bar", "frame": {"title": title, "showTitle": True},
+-- MAGIC                          "encodings": {"x": {"fieldName": "category", "displayName": "Value", "scale": {"type": "categorical", "sort": sort}},
+-- MAGIC                                        "y": {"fieldName": "value", "displayName": title, "scale": {"type": "quantitative"}}},
+-- MAGIC                          "data": {"queryName": "main"}}},
+-- MAGIC                 "position": self._pos(x, y, w, 7)}
+-- MAGIC
+-- MAGIC     def _table(self, name, ds, cols, title, x, y):
+-- MAGIC         return {"widget": {"name": name,
+-- MAGIC                 "queries": [{"name": "main", "query": {"datasetName": ds, "disaggregated": True,
+-- MAGIC                               "fields": [{"name": c, "expression": f"`{c}`"} for c in cols]}}],
+-- MAGIC                 "spec": {"version": 2, "widgetType": "table", "frame": {"title": title, "showTitle": True},
+-- MAGIC                          "encodings": {"columns": [{"fieldName": c, "displayName": c} for c in cols]}, "data": {"queryName": "main"}}},
+-- MAGIC                 "position": self._pos(x, y, 12, 5)}
+-- MAGIC
+-- MAGIC     def run(self, entity):
+-- MAGIC         t_sum, t_dim = tname("gold", entity, "_summary"), tname("gold", entity, "_by_dimension")
+-- MAGIC         for t in (t_sum, t_dim):
+-- MAGIC             require_layer(t, "gold", self.id, "4_gold")
+-- MAGIC         fqs, fqd = (f"`{CATALOG}`.`{SCHEMA}`.`{t}`" for t in (t_sum, t_dim))
+-- MAGIC         measures = [r[0] for r in spark.table(q(t_sum)).filter("metric_column <> '(all rows)'").select("metric_column").collect()]
+-- MAGIC         bd = spark.table(q(t_dim))
+-- MAGIC         dims = [r[0] for r in bd.select("dimension").distinct().orderBy("dimension").collect()]
+-- MAGIC         avg_cols = [c for c in bd.columns if c.startswith("avg_")]
+-- MAGIC
+-- MAGIC         datasets = [{"name": "ds_kpi", "displayName": "Total rows",
+-- MAGIC                      "queryLines": [f"SELECT row_count FROM {fqs} WHERE metric_column = '(all rows)'"]}]
+-- MAGIC         layout = [self._text("w_title", [f"## Medallion dashboard: {entity}",
+-- MAGIC                                           f"Built by the Dashboard Agent from the Gold tables {t_sum} and {t_dim}."], 0, 0, 12, 2)]
+-- MAGIC         counters = [("w_rows", "ds_kpi", "SUM(`row_count`)", "Total rows")]
+-- MAGIC         for i, m in enumerate(measures[:2]):
+-- MAGIC             esc = m.replace("'", "''")
+-- MAGIC             datasets.append({"name": f"ds_m{i}", "displayName": f"Measure {m}",
+-- MAGIC                              "queryLines": [f"SELECT sum_value, avg_value FROM {fqs} WHERE metric_column = '{esc}'"]})
+-- MAGIC             counters += [(f"w_m{i}_sum", f"ds_m{i}", "SUM(`sum_value`)", f"Total {m}"),
+-- MAGIC                          (f"w_m{i}_avg", f"ds_m{i}", "MAX(`avg_value`)", f"Average {m}")]
+-- MAGIC         y = 2
+-- MAGIC         for k, (nm, ds, ex, ti) in enumerate(counters):
+-- MAGIC             layout.append(self._counter(nm, ds, ex, ti, (k % 4) * 3, y + (k // 4) * 3))
+-- MAGIC         y += 3 * ((len(counters) + 3) // 4)
+-- MAGIC         if measures:
+-- MAGIC             cols = ["metric_column", "row_count", "non_null_count", "sum_value", "avg_value", "min_value", "max_value"]
+-- MAGIC             datasets.append({"name": "ds_measures", "displayName": "Measure summary",
+-- MAGIC                              "queryLines": [f"SELECT {', '.join(cols)} FROM {fqs} WHERE metric_column <> '(all rows)'"]})
+-- MAGIC             layout.append(self._table("w_measures", "ds_measures", cols, "Measure summary (count, sum, avg, min, max)", 0, y))
+-- MAGIC             y += 5
+-- MAGIC         for k, d in enumerate(dims):
+-- MAGIC             esc = d.replace("'", "''")
+-- MAGIC             sel = ["dimension_value", "row_count"] + avg_cols[:1]
+-- MAGIC             datasets.append({"name": f"ds_dim{k}", "displayName": f"By {d}",
+-- MAGIC                              "queryLines": [f"SELECT {', '.join(sel)} FROM {fqd} WHERE dimension = '{esc}'"]})
+-- MAGIC             natural = d.startswith(("date_of_", "month_of_"))
+-- MAGIC             layout.append(self._bar(f"w_dim{k}_rows", f"ds_dim{k}", "SUM(`row_count`)", f"Rows by {d}", 0, y, 6 if avg_cols else 12, natural))
+-- MAGIC             if avg_cols:
+-- MAGIC                 layout.append(self._bar(f"w_dim{k}_avg", f"ds_dim{k}", f"MAX(`{avg_cols[0]}`)", f"{avg_cols[0]} by {d}", 6, y, 6, natural))
+-- MAGIC             y += 7
+-- MAGIC
+-- MAGIC         # verify every dataset returns rows before publishing
+-- MAGIC         ds_rows = {ds["name"]: spark.sql("".join(ds["queryLines"])).count() for ds in datasets}
+-- MAGIC         empty = [n for n, c in ds_rows.items() if c == 0]
+-- MAGIC         if empty:
+-- MAGIC             raise RuntimeError(f"[{self.id}] dataset(s) returned no rows: {empty}")
+-- MAGIC
+-- MAGIC         definition = {"datasets": datasets, "pages": [{"name": "overview", "displayName": "Overview", "pageType": "PAGE_TYPE_CANVAS",
+-- MAGIC                                                        "layoutVersion": "GRID_V1", "layout": layout}]}
+-- MAGIC         name = f"Multi-Agent Medallion - {entity}"
+-- MAGIC         folder = re.sub(r"^/Workspace", "", dbutils.widgets.get("dashboard_folder").strip() or f"/Users/{ME}/Multi-Agent Medallion Dashboards")
+-- MAGIC         W.workspace.mkdirs(folder)
+-- MAGIC         wh = self._warehouse()
+-- MAGIC         existing = None
+-- MAGIC         try:
+-- MAGIC             existing = W.workspace.get_status(f"{folder}/{name}.lvdash.json").resource_id
+-- MAGIC         except Exception:
+-- MAGIC             pass
+-- MAGIC         body = Dashboard(display_name=name, serialized_dashboard=json.dumps(definition), warehouse_id=wh)
+-- MAGIC         if existing:
+-- MAGIC             W.lakeview.update(dashboard_id=existing, dashboard=body)
+-- MAGIC             dash_id = existing
+-- MAGIC         else:
+-- MAGIC             body.parent_path = folder
+-- MAGIC             dash_id = W.lakeview.create(dashboard=body).dashboard_id
+-- MAGIC         published = True
+-- MAGIC         try:
+-- MAGIC             W.lakeview.publish(dashboard_id=dash_id, warehouse_id=wh, embed_credentials=True)
+-- MAGIC         except Exception as e:
+-- MAGIC             published = False
+-- MAGIC             print("   publish skipped:", str(e)[:150])
+-- MAGIC         url = f"{W.config.host.rstrip('/')}/dashboardsv3/{dash_id}"
+-- MAGIC         displayHTML(f'<p>Dashboard: <a href="{url}" target="_blank">{name}</a></p>')
+-- MAGIC         facts = {"dashboard": name, "dashboard_id": dash_id, "url": url, "updated_existing": bool(existing), "published": published,
+-- MAGIC                  "widgets": len(layout), "datasets": len(datasets), "dimensions": dims, "measures": measures}
+-- MAGIC         return {"rows_in": sum(ds_rows.values()), "rows_out": len(layout), "outputs": [t_sum, t_dim], "facts": facts}
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Orchestrator task
+-- MAGIC %md
+-- MAGIC ## 7. Orchestrator: routing and dependency chain
+-- MAGIC
+-- MAGIC The orchestrator does three things.
+-- MAGIC 1. **Route**: the prompt becomes an agent and a source folder. Table names such as `silver_sales_csv` are resolved by rules first. The LLM (a function call through the OpenAI client) is used when `agent = auto` or when the rules cannot decide.
+-- MAGIC 2. **Plan**: running Agent N always means Agents 1 to N. Example: `4_gold` runs `1_data_source`, `2_bronze`, `3_silver`, `4_gold`. This is plain code, not an LLM decision, so it cannot be skipped.
+-- MAGIC 3. **Guard**: every agent checks that its input table is in the layer directly before it (Bronze from source, Silver from Bronze, Gold from Silver, Dashboard from Gold). `lineage()` re-checks the full chain afterwards.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Orchestrator code
+-- MAGIC %python
+-- MAGIC LAYER_OF_AGENT = {"1_data_source": "source", "2_bronze": "bronze", "3_silver": "silver", "4_gold": "gold", "5_dashboard": "dashboard"}
+-- MAGIC LAYER_ORDER = ["source", "bronze", "silver", "gold", "dashboard"]
+-- MAGIC
+-- MAGIC class Orchestrator:
+-- MAGIC     def __init__(self):
+-- MAGIC         self.agents = {a.id: a for a in (DataSourceAgent(), BronzeAgent(), SilverAgent(), GoldAgent(), DashboardAgent())}
+-- MAGIC
+-- MAGIC     def plan(self, agent_id):
+-- MAGIC         """Agent N always depends on agents 1..N-1."""
+-- MAGIC         if agent_id not in AGENT_IDS:
+-- MAGIC             raise ValueError(f"Unknown agent '{agent_id}'. Choose one of {AGENT_IDS}")
+-- MAGIC         return AGENT_IDS[: AGENT_IDS.index(agent_id) + 1]
+-- MAGIC
+-- MAGIC     @staticmethod
+-- MAGIC     def _keyword_agent(prompt):
+-- MAGIC         t = prompt.lower()
+-- MAGIC         rules = [("5_dashboard", r"dashboard|visuali|chart"), ("4_gold", r"gold|aggregat|\bsum\b|average|\bavg\b|count"),
+-- MAGIC                  ("3_silver", r"silver|clean|null|duplicate|transform"), ("2_bronze", r"bronze|ingest|load|read"),
+-- MAGIC                  ("1_data_source", r"source|format|size|inventory|profile|how many files")]
+-- MAGIC         for agent_id, pattern in rules:
+-- MAGIC             if re.search(pattern, t):
+-- MAGIC                 return agent_id
+-- MAGIC         return "1_data_source"
+-- MAGIC
+-- MAGIC     def route(self, prompt, agent="auto"):
+-- MAGIC         folders = list_folders()
+-- MAGIC         entity, how, err = None, "rules", None
+-- MAGIC         try:
+-- MAGIC             entity = resolve_entity(prompt, folders)
+-- MAGIC         except ValueError as e:
+-- MAGIC             err = e
+-- MAGIC         agent_id = agent
+-- MAGIC         if agent == "auto" or entity is None:
+-- MAGIC             tool = {"type": "function", "function": {"name": "route_request",
+-- MAGIC                     "description": "Choose the pipeline agent and the source folder that the user's prompt refers to.",
+-- MAGIC                     "parameters": {"type": "object", "properties": {
+-- MAGIC                         "agent": {"type": "string", "enum": AGENT_IDS,
+-- MAGIC                                   "description": "1_data_source=profile files, 2_bronze=ingest, 3_silver=clean nulls/duplicates, 4_gold=aggregates, 5_dashboard=dashboard"},
+-- MAGIC                         "folder": {"type": "string", "description": "Exactly one source folder name, or empty if none is named"}},
+-- MAGIC                         "required": ["agent", "folder"]}}}
+-- MAGIC             r = llm_chat([{"role": "system", "content": f"You route requests in a medallion pipeline. Source folders: {folders}."},
+-- MAGIC                           {"role": "user", "content": prompt}], tools=[tool], tool_name="route_request")
+-- MAGIC             if r and r.choices[0].message.tool_calls:
+-- MAGIC                 args = json.loads(r.choices[0].message.tool_calls[0].function.arguments)
+-- MAGIC                 how = "llm"
+-- MAGIC                 if agent == "auto":
+-- MAGIC                     agent_id = args.get("agent", "auto")
+-- MAGIC                 if entity is None and args.get("folder"):
+-- MAGIC                     try:
+-- MAGIC                         entity = resolve_entity(args["folder"], folders)
+-- MAGIC                     except ValueError as e:
+-- MAGIC                         err = e
+-- MAGIC         if agent_id == "auto":
+-- MAGIC             agent_id, how = self._keyword_agent(prompt), "keywords"
+-- MAGIC         if entity is None and agent_id != "1_data_source":
+-- MAGIC             raise ValueError(f"{err or 'No folder found in the prompt.'}")
+-- MAGIC         hint = layer_hint(prompt)
+-- MAGIC         if hint and LAYER_ORDER.index(hint) >= LAYER_ORDER.index(LAYER_OF_AGENT[agent_id]):
+-- MAGIC             print(f"Note: the prompt names a {hint} table but {agent_id} reads the layer before it; "
+-- MAGIC                   f"the agent will use the {entity!r} chain instead.")
+-- MAGIC         return agent_id, entity, how
+-- MAGIC
+-- MAGIC     def execute(self, agent_id, entity=None):
+-- MAGIC         chain = self.plan(agent_id)
+-- MAGIC         if len(chain) > 1 and not entity:
+-- MAGIC             raise ValueError("Agents 2-5 need a source folder / table name in the prompt.")
+-- MAGIC         print("Execution plan:", " -> ".join(chain), f"| entity: {entity}")
+-- MAGIC         results = []
+-- MAGIC         for aid in chain:
+-- MAGIC             why = "requested" if aid == agent_id else f"dependency of {agent_id}"
+-- MAGIC             print(f"\n=== {aid} ({why}) ===")
+-- MAGIC             log_entity = None if aid == "1_data_source" else entity
+-- MAGIC             started = datetime.utcnow()
+-- MAGIC             try:
+-- MAGIC                 res = self.agents[aid].run(entity)
+-- MAGIC             except Exception as e:
+-- MAGIC                 log_run(aid, log_entity, "FAILED", None, None, [], e, started)
+-- MAGIC                 raise
+-- MAGIC             log_run(aid, log_entity, "SUCCESS", res["rows_in"], res["rows_out"], res["outputs"], json.dumps(res["facts"], default=str), started)
+-- MAGIC             note = llm_note(self.agents[aid].title, res["facts"])
+-- MAGIC             print(f"{aid}: rows_in={res['rows_in']} rows_out={res['rows_out']} outputs={res['outputs']}")
+-- MAGIC             if note:
+-- MAGIC                 print("   LLM note:", note)
+-- MAGIC             results.append({"agent": aid, "title": self.agents[aid].title, **res, "note": note,
+-- MAGIC                             "seconds": round((datetime.utcnow() - started).total_seconds(), 1)})
+-- MAGIC         return results
+-- MAGIC
+-- MAGIC     def lineage(self, entity):
+-- MAGIC         """(layer, table, layer property, source property, expected source) for every table of the entity."""
+-- MAGIC         b, s = tname("bronze", entity), tname("silver", entity)
+-- MAGIC         expected = [("bronze", b, entity), ("silver", s, b),
+-- MAGIC                     ("gold", tname("gold", entity, "_summary"), s), ("gold", tname("gold", entity, "_by_dimension"), s)]
+-- MAGIC         out = []
+-- MAGIC         for layer, t, src in expected:
+-- MAGIC             props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES {q(t)}").collect()}
+-- MAGIC             out.append((layer, t, props.get("medallion.layer"), props.get("medallion.source"), src))
+-- MAGIC         return out
+-- MAGIC
+-- MAGIC ORCH = Orchestrator()
+-- MAGIC for a in AGENT_IDS:
+-- MAGIC     print(f"plan({a}) = {ORCH.plan(a)}")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Run task
+-- MAGIC %md
+-- MAGIC ## 8. Run the selected agent
+-- MAGIC
+-- MAGIC Set the widgets **6. Agent to run** and **7. Prompt**, then run the next cell. Examples:
+-- MAGIC
+-- MAGIC | Agent | Prompt | What runs |
+-- MAGIC | --- | --- | --- |
+-- MAGIC | `1_data_source` | `sales-csv` or empty | Agent 1 |
+-- MAGIC | `2_bronze` | `sales-csv` | Agents 1, 2 |
+-- MAGIC | `3_silver` | `bronze_sales_csv` | Agents 1, 2, 3 |
+-- MAGIC | `4_gold` | `silver_sales_csv` | Agents 1, 2, 3, 4 |
+-- MAGIC | `5_dashboard` | `gold_sales_csv_summary` | Agents 1, 2, 3, 4, 5 |
+-- MAGIC | `auto` | `build a dashboard for users 500k csv` | the LLM picks the agent, then the chain runs |
+
+-- COMMAND ----------
+
+-- DBTITLE 1,App payload helper
+-- MAGIC %python
+-- MAGIC # Used when the notebook is started by the Databricks App (widget 14 app_mode): packs everything the app shows into one JSON string.
+-- MAGIC def _records(df, n=60):
+-- MAGIC     rows = df.limit(n).select(F.to_json(F.struct("*")).alias("j")).collect()
+-- MAGIC     return [json.loads(r.j) for r in rows]
+-- MAGIC
+-- MAGIC def build_app_payload(agent_id, entity, how, prompt, results):
+-- MAGIC     idx = AGENT_IDS.index(agent_id)
+-- MAGIC     p = {"status": "SUCCESS", "agent": agent_id, "entity": entity, "routing": how, "prompt": prompt,
+-- MAGIC          "plan": ORCH.plan(agent_id), "agents": results,
+-- MAGIC          "config": {"catalog": CATALOG, "schema": SCHEMA, "volume": VOL, "llm_endpoint": LLM_ENDPOINT, "use_llm": USE_LLM},
+-- MAGIC          "finished_at": datetime.utcnow().isoformat()}
+-- MAGIC     p["inventory"] = _records(spark.table(q(INV)).select("folder", "file_format", "delimiter", "data_file_count", "marker_file_count",
+-- MAGIC                                                       "total_size_bytes", "total_size_mb", "avg_file_size_mb").orderBy("folder"), 50)
+-- MAGIC     tables = {"bronze": tname("bronze", entity), "silver": tname("silver", entity),
+-- MAGIC               "gold_summary": tname("gold", entity, "_summary"), "gold_by_dimension": tname("gold", entity, "_by_dimension")} if entity else {}
+-- MAGIC     p["layer_counts"] = {k: spark.table(q(t)).count() for k, t in tables.items() if idx >= {"bronze": 1, "silver": 2, "gold_summary": 3, "gold_by_dimension": 3}[k]}
+-- MAGIC     if entity and idx >= 1:
+-- MAGIC         p["bronze_preview"] = _records(spark.table(q(tables["bronze"])), 5)
+-- MAGIC     if entity and idx >= 2:
+-- MAGIC         p["silver_dq"] = _records(spark.table(q(DQ)).filter(F.col("source_table") == tables["bronze"]).orderBy(F.desc("null_pct"), "column_name"), 60)
+-- MAGIC     if entity and idx >= 3:
+-- MAGIC         p["gold_summary"] = _records(spark.table(q(tables["gold_summary"])), 20)
+-- MAGIC         p["gold_by_dimension"] = _records(spark.table(q(tables["gold_by_dimension"])).orderBy("dimension", F.desc("row_count")), 200)
+-- MAGIC         p["lineage"] = [dict(zip(("layer", "table", "layer_property", "source_property", "expected_source"), r)) for r in ORCH.lineage(entity)]
+-- MAGIC     if idx == 4:
+-- MAGIC         p["dashboard"] = results[-1]["facts"]
+-- MAGIC     p["run_log"] = _records(spark.table(q(LOG)).filter(F.col("entity").isin(entity or "*", "*")).orderBy("started_at"), 20)
+-- MAGIC     return p
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Run the selected agent
+-- MAGIC %python
+-- MAGIC prompt, agent_w = dbutils.widgets.get("prompt").strip(), dbutils.widgets.get("agent")
+-- MAGIC APP_MODE = dbutils.widgets.get("app_mode")          # "off" when you run the notebook yourself
+-- MAGIC APP_PAYLOAD = None
+-- MAGIC try:
+-- MAGIC     agent_id, entity, how = ORCH.route(prompt, agent_w)
+-- MAGIC     print(f"Routing ({how}): agent={agent_id}, folder={entity!r}, prompt={prompt!r}")
+-- MAGIC     results = ORCH.execute(agent_id, entity)
+-- MAGIC     print("\nRun log for this entity:")
+-- MAGIC     display(spark.table(q(LOG)).filter(F.col("entity").isin(entity or "*", "*")).orderBy("started_at"))
+-- MAGIC     if APP_MODE != "off":
+-- MAGIC         APP_PAYLOAD = build_app_payload(agent_id, entity, how, prompt, results)
+-- MAGIC except Exception as e:
+-- MAGIC     if APP_MODE == "off":
+-- MAGIC         raise
+-- MAGIC     APP_PAYLOAD = {"status": "FAILED", "error": f"{type(e).__name__}: {e}", "prompt": prompt, "agent": agent_w}
+-- MAGIC
+-- MAGIC # Called from the Databricks App: hand the result back to the job run (skipped for interactive runs)
+-- MAGIC if APP_PAYLOAD and (APP_MODE == "chain" or APP_PAYLOAD["status"] == "FAILED"):
+-- MAGIC     dbutils.notebook.exit(json.dumps(APP_PAYLOAD, default=str))
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Validation intro
+-- MAGIC %md
+-- MAGIC ## 9. Validation against the Medallion flow
+-- MAGIC
+-- MAGIC Every check below prints PASS or FAIL and compares the agents' output with an independently derived value: the Files API instead of `dbutils`, SQL `read_files` instead of the Spark reader, SQL `COUNT(DISTINCT ...)` instead of `dropDuplicates`, SQL sums instead of DataFrame sums, and a small table with planted defects whose answer is known in advance.
+-- MAGIC
+-- MAGIC The next cell runs the full chain (Agents 1 to 5) for the folders in widget **12**, so the checks do not depend on which agent was chosen above.
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Validation run and harness
+-- MAGIC %python
+-- MAGIC VAL = [f.strip() for f in dbutils.widgets.get("validate_folders").split(",") if f.strip()]
+-- MAGIC # Known facts about the source, used as control totals / expected formats
+-- MAGIC CONTROL = {"events-500k-json": 500000, "products-csv": 12, "sales-csv": 10510, "users-500k-csv": 500000}
+-- MAGIC EXPECTED_FMT = {"products-csv": ("csv", ","), "sales-csv": ("csv", "|"), "users-500k-csv": ("csv", "\t"), "events-500k-json": ("json", None)}
+-- MAGIC RESULTS = []
+-- MAGIC
+-- MAGIC def check(name, ok, detail=""):
+-- MAGIC     RESULTS.append((name, "PASS" if ok else "FAIL", str(detail)))
+-- MAGIC     print(("PASS" if ok else "FAIL"), "-", name, ("| " + str(detail)) if detail != "" else "")
+-- MAGIC
+-- MAGIC def sql_val(stmt):
+-- MAGIC     return spark.sql(stmt).collect()[0][0]
+-- MAGIC
+-- MAGIC for fo in VAL:
+-- MAGIC     print(f"\n##### full chain for {fo}")
+-- MAGIC     ORCH.execute("5_dashboard", fo)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Check Agent 1
+-- MAGIC %python
+-- MAGIC # CHECK Agent 1 (Data Source): compare the inventory with the Files API
+-- MAGIC inv = {r.folder: r for r in spark.table(q(INV)).collect()}
+-- MAGIC api = {}
+-- MAGIC for e in W.files.list_directory_contents(VOL):
+-- MAGIC     if e.is_directory:
+-- MAGIC         nm = e.name.rstrip("/")
+-- MAGIC         files = [x for x in W.files.list_directory_contents(f"{VOL}/{nm}") if not x.is_directory and not x.name.startswith("_")]
+-- MAGIC         api[nm] = (len(files), sum(x.file_size for x in files))
+-- MAGIC check("A1 one inventory row per source folder", set(inv) == set(api), f"{len(inv)} inventory rows, {len(api)} folders")
+-- MAGIC check("A1 file counts and byte sizes equal the Files API", all((inv[f].data_file_count, inv[f].total_size_bytes) == api[f] for f in api))
+-- MAGIC for fo, (fmt, d) in EXPECTED_FMT.items():
+-- MAGIC     check(f"A1 {fo}: format={fmt}, delimiter={d!r}", fo in inv and inv[fo].file_format == fmt and inv[fo].delimiter == d,
+-- MAGIC           f"found {inv[fo].file_format}, {inv[fo].delimiter!r}" if fo in inv else "missing")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Check Agent 2
+-- MAGIC %python
+-- MAGIC # CHECK Agent 2 (Bronze): row count equals SQL read_files and the known control total
+-- MAGIC for fo in VAL:
+-- MAGIC     fmt, d = EXPECTED_FMT[fo]
+-- MAGIC     opts = f", header => 'true', delimiter => '{d}'" if fmt == "csv" else ""
+-- MAGIC     expected = sql_val(f"SELECT count(*) FROM read_files('{VOL}/{fo}/', format => '{fmt}'{opts})")
+-- MAGIC     got = sql_val(f"SELECT count(*) FROM {q(tname('bronze', fo))}")
+-- MAGIC     check(f"A2 bronze_{slug(fo)} rows = read_files rows", got == expected, f"{got} vs {expected}")
+-- MAGIC     if fo in CONTROL:
+-- MAGIC         check(f"A2 bronze_{slug(fo)} rows = control total {CONTROL[fo]}", got == CONTROL[fo])
+-- MAGIC     check(f"A2 bronze_{slug(fo)} is tagged bronze with source {fo}", table_layer(tname("bronze", fo)) == "bronze")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Check Agent 3
+-- MAGIC %python
+-- MAGIC # CHECK Agent 3 (Silver): independent SQL distinct counts + a planted-defect table with a known answer
+-- MAGIC for fo in VAL:
+-- MAGIC     b, s = tname("bronze", fo), tname("silver", fo)
+-- MAGIC     n_b = sql_val(f"SELECT count(*) FROM {q(b)}")
+-- MAGIC     n_s = sql_val(f"SELECT count(*) FROM {q(s)}")
+-- MAGIC     distinct_b = sql_val(f"SELECT count(*) FROM (SELECT DISTINCT * EXCEPT (_source_file, _ingested_at) FROM {q(b)})")
+-- MAGIC     scols = [c for c in spark.table(q(s)).columns if c not in AUDIT_COLS + ("_silver_processed_at",)]
+-- MAGIC     distinct_s = sql_val(f"SELECT count(*) FROM (SELECT DISTINCT {', '.join('`'+c+'`' for c in scols)} FROM {q(s)})")
+-- MAGIC     dq_dups = sql_val(f"SELECT max(duplicate_rows) FROM {q(DQ)} WHERE source_table = '{b}'")
+-- MAGIC     dq_cols = sql_val(f"SELECT count(*) FROM {q(DQ)} WHERE source_table = '{b}'")
+-- MAGIC     n_bcols = len([c for c in spark.table(q(b)).columns if c not in AUDIT_COLS])
+-- MAGIC     check(f"A3 {s} has no duplicate rows", n_s == distinct_s, f"{n_s} rows, {distinct_s} distinct")
+-- MAGIC     check(f"A3 {s} rows = distinct Bronze rows (SQL)", n_s == distinct_b, f"{n_s} vs {distinct_b}")
+-- MAGIC     check(f"A3 {s} rows <= Bronze rows", n_s <= n_b, f"{n_s} <= {n_b}")
+-- MAGIC     check(f"A3 DQ report duplicates = Bronze rows - distinct rows", dq_dups == n_b - distinct_b, f"{dq_dups} vs {n_b - distinct_b}")
+-- MAGIC     check(f"A3 DQ report has one row per Bronze column", dq_cols == n_bcols, f"{dq_cols} vs {n_bcols}")
+-- MAGIC
+-- MAGIC # Planted defects: 6 rows = 1 exact duplicate, 1 blank string, 2 NULL names, 1 all-NULL row.
+-- MAGIC QA = "qa-test"
+-- MAGIC planted = [(1, "a", 10.0), (1, "a", 10.0), (2, "  ", 20.0), (3, None, 30.0), (4, "d", None), (None, None, None)]
+-- MAGIC (spark.createDataFrame([p + ("qa", datetime.utcnow()) for p in planted], "id int, name string, val double, _source_file string, _ingested_at timestamp")
+-- MAGIC       .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(q(tname("bronze", QA))))
+-- MAGIC tag_table(tname("bronze", QA), "bronze", QA, "qa")
+-- MAGIC res = SilverAgent().run(QA)
+-- MAGIC rep = {r.column_name: r for r in spark.table(q(DQ)).filter(F.col("source_table") == tname("bronze", QA)).collect()}
+-- MAGIC check("A3 planted: 1 duplicate row found", res["facts"]["duplicate_rows"] == 1, res["facts"]["duplicate_rows"])
+-- MAGIC check("A3 planted: name has 2 NULLs and 1 blank", (rep["name"].null_count, rep["name"].blank_count) == (2, 1), (rep["name"].null_count, rep["name"].blank_count))
+-- MAGIC check("A3 planted: Silver keeps 4 rows (6 - 1 duplicate - 1 all-NULL row)", res["rows_out"] == 4, res["rows_out"])
+-- MAGIC # Silver rows: (1,a) (2,blank->NULL) (3,NULL) (4,d) -> exactly 2 NULL names (the all-NULL row was dropped)
+-- MAGIC check("A3 planted: blank name became NULL (2 NULL names in Silver)", sql_val(f"SELECT count(*) FROM {q(tname('silver', QA))} WHERE name IS NULL") == 2)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Check Agent 4
+-- MAGIC %python
+-- MAGIC # CHECK Agent 4 (Gold): recompute count / sum / avg with SQL on Silver, and on the planted table
+-- MAGIC def close(a, b):
+-- MAGIC     return a is not None and b is not None and abs(a - b) <= 1e-6 * max(1.0, abs(b))
+-- MAGIC
+-- MAGIC for fo in VAL:
+-- MAGIC     s, gs, gd = tname("silver", fo), tname("gold", fo, "_summary"), tname("gold", fo, "_by_dimension")
+-- MAGIC     n_s = sql_val(f"SELECT count(*) FROM {q(s)}")
+-- MAGIC     check(f"A4 {gs} (all rows) = Silver rows", sql_val(f"SELECT row_count FROM {q(gs)} WHERE metric_column = '(all rows)'") == n_s)
+-- MAGIC     for m in [r[0] for r in spark.sql(f"SELECT metric_column FROM {q(gs)} WHERE metric_column <> '(all rows)'").collect()]:
+-- MAGIC         exp = spark.sql(f"SELECT sum(`{m}`) AS s, avg(`{m}`) AS a FROM {q(s)}").first()
+-- MAGIC         got = spark.sql(f"SELECT sum_value AS s, avg_value AS a FROM {q(gs)} WHERE metric_column = '{m}'").first()
+-- MAGIC         check(f"A4 {gs}.{m}: sum and avg equal SQL on Silver", close(got.s, exp.s) and close(got.a, exp.a), f"sum {got.s} vs {exp.s}")
+-- MAGIC     for d in [r[0] for r in spark.sql(f"SELECT DISTINCT dimension FROM {q(gd)}").collect()]:
+-- MAGIC         tot = sql_val(f"SELECT sum(row_count) FROM {q(gd)} WHERE dimension = '{d}'")
+-- MAGIC         check(f"A4 {gd}: group counts of '{d}' add up to Silver rows", tot == n_s, f"{tot} vs {n_s}")
+-- MAGIC
+-- MAGIC # Control total from an independent layer: revenue of sales-csv recomputed from Bronze
+-- MAGIC if "sales-csv" in VAL:
+-- MAGIC     exp = sql_val(f"SELECT sum(purchase_revenue_in_usd) FROM {q(tname('bronze', 'sales-csv'))}")
+-- MAGIC     got = sql_val(f"SELECT sum_value FROM {q(tname('gold', 'sales-csv', '_summary'))} WHERE metric_column = 'purchase_revenue_in_usd'")
+-- MAGIC     check("A4 sales-csv revenue in Gold = revenue recomputed from Bronze", close(got, exp), f"{got} vs {exp}")
+-- MAGIC
+-- MAGIC # Planted table: silver rows are (1,a,10) (2,NULL,20) (3,NULL,30) (4,d,NULL) -> count 4, non-null 3, sum 60, avg 20
+-- MAGIC res = GoldAgent().run(QA)
+-- MAGIC row = spark.sql(f"SELECT * FROM {q(tname('gold', QA, '_summary'))} WHERE metric_column = 'val'").first()
+-- MAGIC check("A4 planted: count=4, non-null=3, sum=60, avg=20", (row.row_count, row.non_null_count, row.sum_value, row.avg_value) == (4, 3, 60.0, 20.0),
+-- MAGIC       (row.row_count, row.non_null_count, row.sum_value, row.avg_value))
+-- MAGIC for t in (tname("bronze", QA), tname("silver", QA), tname("gold", QA, "_summary"), tname("gold", QA, "_by_dimension")):
+-- MAGIC     spark.sql(f"DROP TABLE IF EXISTS {q(t)}")
+-- MAGIC spark.sql(f"DELETE FROM {q(DQ)} WHERE source_table = '{tname('bronze', QA)}'")
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Check Agent 5
+-- MAGIC %python
+-- MAGIC # CHECK Agent 5 (Dashboard): the dashboard exists once, reads only Gold tables, and every widget points at a dataset
+-- MAGIC folder = re.sub(r"^/Workspace", "", dbutils.widgets.get("dashboard_folder").strip() or f"/Users/{ME}/Multi-Agent Medallion Dashboards")
+-- MAGIC names_in_folder = [o.path.split("/")[-1] for o in W.workspace.list(folder)]
+-- MAGIC for fo in VAL:
+-- MAGIC     name = f"Multi-Agent Medallion - {fo}"
+-- MAGIC     check(f"A5 exactly one dashboard named '{name}'", names_in_folder.count(f"{name}.lvdash.json") == 1)
+-- MAGIC     dash_id = W.workspace.get_status(f"{folder}/{name}.lvdash.json").resource_id
+-- MAGIC     d = W.lakeview.get(dash_id)
+-- MAGIC     spec = json.loads(d.serialized_dashboard)
+-- MAGIC     ds_names = {x["name"] for x in spec["datasets"]}
+-- MAGIC     sql = " ".join("".join(x["queryLines"]) for x in spec["datasets"])
+-- MAGIC     used = {w.get("widget", {}).get("queries", [{}])[0].get("query", {}).get("datasetName") for w in spec["pages"][0]["layout"]} - {None}
+-- MAGIC     check(f"A5 {fo}: every widget dataset exists", used <= ds_names, f"{len(ds_names)} datasets")
+-- MAGIC     check(f"A5 {fo}: datasets read only gold_ tables", f"`{tname('gold', fo, '_summary')}`" in sql and not re.search(r"`(bronze|silver)_", sql))
+-- MAGIC     try:
+-- MAGIC         W.lakeview.get_published(dash_id)
+-- MAGIC         pub = True
+-- MAGIC     except Exception:
+-- MAGIC         pub = False
+-- MAGIC     check(f"A5 {fo}: dashboard is published", pub)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Dependency tests
+-- MAGIC %python
+-- MAGIC # CHECK dependency chain: running Agent N must run Agents 1..N-1 first, and nothing after N
+-- MAGIC for i, a in enumerate(AGENT_IDS):
+-- MAGIC     check(f"DEP plan({a}) = agents 1..{i + 1}", ORCH.plan(a) == AGENT_IDS[: i + 1])
+-- MAGIC
+-- MAGIC fo = VAL[0]
+-- MAGIC for t in (tname("bronze", fo), tname("silver", fo), tname("gold", fo, "_summary"), tname("gold", fo, "_by_dimension")):
+-- MAGIC     spark.sql(f"DROP TABLE IF EXISTS {q(t)}")
+-- MAGIC # Layer guard: Silver / Gold / Dashboard refuse to run when their input layer is missing
+-- MAGIC for agent in (SilverAgent(), GoldAgent(), DashboardAgent()):
+-- MAGIC     try:
+-- MAGIC         agent.run(fo)
+-- MAGIC         check(f"DEP guard: {agent.id} refuses a missing input layer", False, "no error raised")
+-- MAGIC     except RuntimeError as e:
+-- MAGIC         check(f"DEP guard: {agent.id} refuses a missing input layer", True, str(e)[:90])
+-- MAGIC
+-- MAGIC # Run Gold only: the orchestrator must execute 1 -> 2 -> 3 -> 4 in order and must not run 5
+-- MAGIC res = ORCH.execute("4_gold", fo)
+-- MAGIC check(f"DEP gold run executed exactly agents 1-4 in order", [r["agent"] for r in res] == AGENT_IDS[:4], [r["agent"] for r in res])
+-- MAGIC log = {r.agent: r for r in spark.table(q(LOG)).filter(F.col("entity").isin(fo, "*")).collect()}
+-- MAGIC check("DEP log: started/finished times follow the Medallion order",
+-- MAGIC       all(log[AGENT_IDS[i]].finished_at <= log[AGENT_IDS[i + 1]].started_at for i in range(3)))
+-- MAGIC check("DEP log: 5_dashboard was not re-run by the gold request", log["5_dashboard"].started_at < log["1_data_source"].started_at)
+-- MAGIC for row in ORCH.lineage(fo):
+-- MAGIC     check(f"DEP lineage {row[1]}: layer={row[0]}, source={row[4]}", row[2] == row[0] and row[3] == row[4], f"found layer={row[2]}, source={row[3]}")
+-- MAGIC
+-- MAGIC # Routing
+-- MAGIC check("ROUTE table name silver_sales_csv -> sales-csv", ORCH.route("silver_sales_csv", "4_gold")[:2] == ("4_gold", "sales-csv"))
+-- MAGIC check("ROUTE auto: 'build a dashboard for users 500k csv'", ORCH.route("build a dashboard for users 500k csv", "auto")[:2] == ("5_dashboard", "users-500k-csv"))
+-- MAGIC try:
+-- MAGIC     resolve_entity("users")
+-- MAGIC     check("ROUTE ambiguous prompt 'users' is rejected", False)
+-- MAGIC except ValueError as e:
+-- MAGIC     check("ROUTE ambiguous prompt 'users' is rejected", True, str(e)[:80])
+-- MAGIC
+-- MAGIC # Restore the dashboard for fo after the Gold-only run
+-- MAGIC ORCH.execute("5_dashboard", fo)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Idempotency test
+-- MAGIC %python
+-- MAGIC # CHECK re-run: a second full run gives the same row counts and the same single dashboard
+-- MAGIC def snapshot(fo):
+-- MAGIC     tabs = [tname("bronze", fo), tname("silver", fo), tname("gold", fo, "_summary"), tname("gold", fo, "_by_dimension")]
+-- MAGIC     snap = {t: sql_val(f"SELECT count(*) FROM {q(t)}") for t in tabs}
+-- MAGIC     snap["dq_rows"] = sql_val(f"SELECT count(*) FROM {q(DQ)} WHERE source_table = '{tname('bronze', fo)}'")
+-- MAGIC     snap["log_rows"] = sql_val(f"SELECT count(*) FROM {q(LOG)} WHERE entity IN ('{fo}', '*')")
+-- MAGIC     snap["inventory_rows"] = sql_val(f"SELECT count(*) FROM {q(INV)}")
+-- MAGIC     path = f"{folder}/Multi-Agent Medallion - {fo}.lvdash.json"
+-- MAGIC     snap["dashboard_id"] = W.workspace.get_status(path).resource_id
+-- MAGIC     snap["dashboards_in_folder"] = [o.path for o in W.workspace.list(folder)].count(path)
+-- MAGIC     return snap
+-- MAGIC
+-- MAGIC for fo in VAL:
+-- MAGIC     before = snapshot(fo)
+-- MAGIC     ORCH.execute("5_dashboard", fo)
+-- MAGIC     after = snapshot(fo)
+-- MAGIC     check(f"IDEMPOTENT {fo}: row counts, log rows and dashboard id unchanged", before == after, f"before={before} after={after}" if before != after else before)
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Validation summary
+-- MAGIC %python
+-- MAGIC summary = spark.createDataFrame(RESULTS, "check string, result string, detail string")
+-- MAGIC display(summary.orderBy(F.col("result").desc(), "check"))
+-- MAGIC failed = [r for r in RESULTS if r[1] == "FAIL"]
+-- MAGIC print(f"{len(RESULTS) - len(failed)} of {len(RESULTS)} checks PASSED")
+-- MAGIC if dbutils.widgets.get("app_mode") == "chain+validation" and APP_PAYLOAD:      # Databricks App run
+-- MAGIC     APP_PAYLOAD.update({"checks": [{"check": r[0], "result": r[1], "detail": r[2]} for r in RESULTS],
+-- MAGIC                         "checks_passed": len(RESULTS) - len(failed), "checks_total": len(RESULTS)})
+-- MAGIC     dbutils.notebook.exit(json.dumps(APP_PAYLOAD, default=str))
+-- MAGIC assert not failed, f"{len(failed)} check(s) FAILED: {[r[0] for r in failed]}"
+
+-- COMMAND ----------
+
+-- DBTITLE 1,Databricks App section
+-- MAGIC %md
+-- MAGIC ## 10. Databricks App
+-- MAGIC
+-- MAGIC The Streamlit app in the folder `multi-agent-medallion-app` is the front end of this notebook. It starts this notebook as a job run and passes every widget value as a job parameter; widget **14. App mode** tells the notebook to hand its result back instead of only displaying it.
+-- MAGIC
+-- MAGIC | app_mode | What the notebook does |
+-- MAGIC | --- | --- |
+-- MAGIC | `off` | normal interactive run (default) |
+-- MAGIC | `chain` | runs section 8, then returns the agent results to the app with `dbutils.notebook.exit` |
+-- MAGIC | `chain+validation` | also runs section 9 and returns the PASS/FAIL checks |
+-- MAGIC
+-- MAGIC Setup, deployment and checks of the app are in the notebook **Databricks Apps**.
