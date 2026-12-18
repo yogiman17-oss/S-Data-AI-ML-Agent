@@ -1,0 +1,12 @@
+Need to build the Multi-Agent in the notebook for the path "/Workspace/Users/yogesh.ghorpade@databricks.com/2. Sessions/1. Data & AI/Labs/Multi-Agent OpenAI.ipynb", Use dataset: "databricks_simulated_e_commerce_clickstream_data"
+
+Goal: Medallion Architecture,
+Objective: to create 5 Agents such as:
+1. Data Source: Identify the file format and required information, file size, number of files, under each folder. 
+2. Bronze: need the task of data ingestion, where will carry the activity of reading the data from data source and writing to the table (Create the table), from prompt fetch the required file to be ingested
+3. Silver: Need Data transformation activity where will find the null and duplicates. Provide the table name as a prompt, system will fetch from bronze layer.
+4 Gold: Show the aggregate function such as count, sum avg. the prompt will be the table name, the system will fetch from silver layer.
+5. Dashboard: Build the dashboard for the table name. System will fetch the gold layer.
+There is the dependencies of the agent with the previous one, 
+example, if i'm executing the Gold Agent, then in this case it should go with execution of previous agent such as agent 1, then 2 and so on till the previous of actual one. Similarly for other Agents too. And also validate this w.r.t to Medallion Architecture flow.
+ 
